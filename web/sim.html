@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>先声 · 调度模拟器</title>
+  <link rel="stylesheet" href="/sim.css">
+</head>
+<body>
+  <main class="sim-shell">
+    <header class="sim-header">
+      <div>
+        <h1>调度模拟器</h1>
+        <p class="muted">同一批候选语句，走服务端真实的仲裁代码。零模型费用、确定性、可以逐秒拖回去看。</p>
+      </div>
+      <nav class="sim-nav">
+        <a href="/vlm">试用页</a>
+        <a href="/replay">会话回放</a>
+        <a href="/report">轨迹报告</a>
+      </nav>
+    </header>
+
+    <section id="sim-login" class="panel login-panel" hidden>
+      <label for="passcode">体验口令</label>
+      <div class="inline">
+        <input id="passcode" type="password" autocomplete="current-password" placeholder="输入体验口令">
+        <button id="login-button">进入</button>
+      </div>
+      <p id="login-status" class="status" aria-live="polite"></p>
+    </section>
+
+    <section class="panel controls">
+      <label>场景
+        <select id="scenario-select"></select>
+      </label>
+      <label>策略 A（主）
+        <select id="policy-a-select"></select>
+      </label>
+      <label>策略 B（对照）
+        <select id="policy-b-select"></select>
+      </label>
+      <label>起播延迟（ms）
+        <input id="start-delay" type="number" min="0" max="3000" step="100" value="800">
+      </label>
+      <label>语速倍数
+        <input id="speech-rate" type="number" min="0.5" max="2" step="0.1" value="1">
+      </label>
+      <label>安全送达上限（ms）
+        <input id="safety-deadline" type="number" min="500" max="6000" step="100" value="2000">
+      </label>
+      <button id="run-button" class="primary">运行</button>
+    </section>
+
+    <p id="scenario-desc" class="scenario-desc"></p>
+    <p id="verdict" class="verdict" hidden></p>
+
+    <section class="panel transport">
+      <button id="play-button" type="button">▶ 播放</button>
+      <input id="scrubber" type="range" min="0" max="1000" value="0" step="1" aria-label="时间进度">
+      <span id="clock" class="clock">0.0s</span>
+      <div class="speeds" role="group" aria-label="播放速度">
+        <button type="button" data-speed="0.5">0.5×</button>
+        <button type="button" data-speed="1" class="is-active">1×</button>
+        <button type="button" data-speed="2">2×</button>
+        <button type="button" data-speed="4">4×</button>
+      </div>
+    </section>
+
+    <p id="sim-status" class="status" aria-live="polite"></p>
+
+    <section id="tracks" class="tracks"></section>
+
+    <details class="panel data-panel" open>
+      <summary>数据：延迟敏感性与全场景总览</summary>
+      <div class="data-controls">
+        <label>视图
+          <select id="matrix-view">
+            <option value="delay">当前场景 × 起播延迟</option>
+            <option value="all">全部场景 × 策略（当前延迟）</option>
+          </select>
+        </label>
+        <button id="matrix-run" type="button">重新计算</button>
+        <button id="matrix-csv" type="button">下载 CSV</button>
+      </div>
+      <p id="matrix-summary" class="matrix-summary" aria-live="polite"></p>
+      <div id="matrix-table" class="matrix-scroll"></div>
+    </details>
+
+    <p id="constants" class="constants"></p>
+  </main>
+  <script src="/sim.js" defer></script>
+</body>
+</html>

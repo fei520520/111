@@ -14,6 +14,9 @@ import { SceneChangeAgent } from "./agent/scene-change-agent.js";
 import { RequestAgent } from "./agent/request-agent.js";
 import { decideUtterance, fifoPolicy, safetyFirstPolicy, type SpokenRecord, type Utterance, type UtteranceKind } from "./agent/response-arbiter.js";
 import { HAZARD_MAX_FRAMES, checkHazard, type HazardFrame } from "./agent/hazard-check.js";
+import { buildSessionIndex, parseEvent, parseFrame, parseJsonl, isSafeFrameName, isSafeSessionId, type ParsedJsonl, type ReplayEvent, type ReplayFrame } from "./replay-index.js";
+import { SCENARIOS, SIM_CONSTANTS, SIM_POLICIES, findPolicy, findScenario, simulateTimeline } from "./sim/arbiter-timeline.js";
+import { buildMatrix } from "./sim/arbiter-matrix.js";
 
 const PORT = Number(process.env.VLM_TRIAL_PORT || "8765");
 /** LAN IPv4 captured by scripts/setup-lan-tls.ps1, used only for console hints. */
@@ -868,7 +871,12 @@ async function handleArbiter(req: IncomingMessage, res: ServerResponse, session:
 	await appendSessionEvent(experimentRoot, session.id, {
 		type: "arbiter_decision",
 		goal: candidate.text.slice(0, 200),
-		details: { policy: policy.name, source: candidate.source, ...decision.record },
+		details: {
+			policy: policy.name,
+			source: candidate.source,
+			...(candidate.latchKey ? { latchKey: candidate.latchKey } : {}),
+			...decision.record,
+		},
 	});
 	json(res, 200, {
 		action: decision.action,
@@ -1107,6 +1115,12 @@ async function serveStatic(pathname: string, res: ServerResponse): Promise<void>
 		"/motion-fusion.js": { file: "motion-fusion.js", type: "text/javascript; charset=utf-8" },
 		"/motion-vio-bridge.js": { file: "motion-vio-bridge.js", type: "text/javascript; charset=utf-8" },
 		"/style.css": { file: "style.css", type: "text/css; charset=utf-8" },
+		"/replay": { file: "replay.html", type: "text/html; charset=utf-8" },
+		"/replay.js": { file: "replay.js", type: "text/javascript; charset=utf-8" },
+		"/replay.css": { file: "replay.css", type: "text/css; charset=utf-8" },
+		"/sim": { file: "sim.html", type: "text/html; charset=utf-8" },
+		"/sim.js": { file: "sim.js", type: "text/javascript; charset=utf-8" },
+		"/sim.css": { file: "sim.css", type: "text/css; charset=utf-8" },
 	};
 	const asset = assets[pathname];
 	if (!asset) { json(res, 404, { error: "Not found" }); return; }
@@ -1182,6 +1196,169 @@ async function serveReport(pathname: string, res: ServerResponse): Promise<void>
 	res.end(await readFile(file));
 }
 
+// --- Read-only session replay -------------------------------------------------
+// The page under /replay shows what the server already recorded. It writes nothing,
+// so an operator can walk through a session after the fact without touching the
+// recording that the evaluation numbers are based on.
+const REPLAY_MAX_SESSIONS = 60;
+const REPLAY_MAX_EVENTS = 3_000;
+
+async function readTextIfExists(path: string): Promise<string | null> {
+	try { return await readFile(path, "utf8"); } catch { return null; }
+}
+
+function parseRecordIfObject(raw: string | null): Record<string, unknown> | null {
+	if (!raw) return null;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+	} catch { return null; }
+}
+
+async function readSessionData(sessionId: string): Promise<{
+	manifest: Record<string, unknown> | null;
+	events: ParsedJsonl<ReplayEvent>;
+	frames: ParsedJsonl<ReplayFrame>;
+}> {
+	const directory = resolve(experimentRoot, sessionId);
+	const [manifestRaw, eventsRaw, framesRaw] = await Promise.all([
+		readTextIfExists(resolve(directory, "session.json")),
+		readTextIfExists(resolve(directory, "events.jsonl")),
+		readTextIfExists(resolve(directory, "live", "frames.jsonl")),
+	]);
+	return {
+		manifest: parseRecordIfObject(manifestRaw),
+		events: parseJsonl(eventsRaw ?? "", parseEvent),
+		frames: parseJsonl(framesRaw ?? "", parseFrame),
+	};
+}
+
+async function handleSessionList(res: ServerResponse): Promise<void> {
+	let names: string[] = [];
+	try {
+		names = (await readdir(experimentRoot, { withFileTypes: true }))
+			.filter((entry) => entry.isDirectory() && isSafeSessionId(entry.name))
+			.map((entry) => entry.name)
+			.slice(0, REPLAY_MAX_SESSIONS);
+	} catch { names = []; }
+	const sessions = await Promise.all(names.map(async (sessionId) => {
+		const data = await readSessionData(sessionId);
+		return buildSessionIndex({ sessionId, manifest: data.manifest, events: data.events.rows, frames: data.frames.rows });
+	}));
+	sessions.sort((left, right) => (right.lastActivity ?? "").localeCompare(left.lastActivity ?? "") || left.sessionId.localeCompare(right.sessionId));
+	json(res, 200, { sessions });
+}
+
+async function handleSessionReplay(sessionId: string, res: ServerResponse): Promise<void> {
+	if (!isSafeSessionId(sessionId) || !existsSync(resolve(experimentRoot, sessionId))) { json(res, 404, { error: "Session not found" }); return; }
+	const data = await readSessionData(sessionId);
+	const events = data.events.rows.slice(-REPLAY_MAX_EVENTS);
+	const frames = data.frames.rows.slice(-REPLAY_MAX_EVENTS);
+	json(res, 200, {
+		session: buildSessionIndex({ sessionId, manifest: data.manifest, events: data.events.rows, frames: data.frames.rows }),
+		manifest: data.manifest,
+		events,
+		frames,
+		truncated: { events: data.events.rows.length > events.length, frames: data.frames.rows.length > frames.length },
+		invalid: { events: data.events.invalid, frames: data.frames.invalid },
+	});
+}
+
+async function serveSessionFrame(sessionId: string, frameName: string, res: ServerResponse): Promise<void> {
+	if (!isSafeSessionId(sessionId) || !isSafeFrameName(frameName)) { json(res, 404, { error: "Not found" }); return; }
+	const file = resolve(experimentRoot, sessionId, "live", frameName);
+	if (!existsSync(file)) { json(res, 404, { error: "Not found" }); return; }
+	res.writeHead(200, {
+		"Content-Type": "image/jpeg",
+		"Cache-Control": "private, no-store",
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy": "no-referrer",
+	});
+	res.end(await readFile(file));
+}
+
+// --- Scheduling simulator -----------------------------------------------------
+// Runs the production arbiter over a constructed candidate stream and returns the
+// moments in between, so the browser can animate a schedule instead of a table.
+// No model call is involved, which is why it can be run as often as a demo needs.
+const SIM_MAX_POLICIES = 2;
+const SIM_MAX_START_DELAY_MS = 3_000;
+
+function handleSimScenarios(res: ServerResponse): void {
+	json(res, 200, {
+		scenarios: SCENARIOS.map(({ id, label, description }) => ({ id, label, description })),
+		policies: SIM_POLICIES,
+		constants: SIM_CONSTANTS,
+	});
+}
+
+async function handleSimArbiter(req: IncomingMessage, res: ServerResponse): Promise<void> {
+	const input = await bodyJson(req);
+	const scenario = findScenario(typeof input.scenario === "string" ? input.scenario : "");
+	if (!scenario) { json(res, 400, { error: "未知场景" }); return; }
+	const requested = Array.isArray(input.policies)
+		? input.policies.filter((value): value is string => typeof value === "string")
+		: [];
+	const policyIds = [...new Set(requested)].slice(0, SIM_MAX_POLICIES);
+	if (!policyIds.length) policyIds.push("safety-first");
+	const rawDelay = input.startDelayMs;
+	const rawRate = input.speechRate;
+	const rawDeadline = input.safetyDeadlineMs;
+	const options = {
+		...(typeof rawDelay === "number" && Number.isFinite(rawDelay)
+			? { startDelayMs: Math.min(SIM_MAX_START_DELAY_MS, Math.max(0, Math.round(rawDelay))) }
+			: {}),
+		...(typeof rawRate === "number" && Number.isFinite(rawRate)
+			? { speechRate: Math.min(2, Math.max(0.5, Math.round(rawRate * 100) / 100)) }
+			: {}),
+		...(typeof rawDeadline === "number" && Number.isFinite(rawDeadline)
+			? { safetyDeadlineMs: Math.min(6_000, Math.max(500, Math.round(rawDeadline))) }
+			: {}),
+	};
+	const trace = scenario.build();
+	const timelines = [];
+	for (const id of policyIds) {
+		const policy = findPolicy(id);
+		if (!policy) { json(res, 400, { error: `未知策略：${id}` }); return; }
+		timelines.push(simulateTimeline(trace, policy, options));
+	}
+	json(res, 200, {
+		scenario: { id: scenario.id, label: scenario.label, description: scenario.description },
+		startDelayMs: timelines[0]?.startDelayMs ?? 0,
+		speechRate: timelines[0]?.speechRate ?? 1,
+		safetyDeadlineMs: timelines[0]?.summary.safetyDeadlineMs ?? SIM_CONSTANTS.safetyDeadlineMs,
+		timelines,
+	});
+}
+
+/**
+ * The grid behind the "数据" panel: every scenario crossed with every policy and start delay.
+ * Cell count is capped (3 policies × 6 delays × 9 scenarios) so a demo cannot accidentally ask for
+ * a million simulations.
+ */
+async function handleSimMatrix(req: IncomingMessage, res: ServerResponse): Promise<void> {
+	const input = await bodyJson(req);
+	const policies = Array.isArray(input.policies)
+		? input.policies.filter((value): value is string => typeof value === "string")
+		: undefined;
+	const delays = Array.isArray(input.delays)
+		? input.delays.filter((value): value is number => typeof value === "number" && Number.isFinite(value))
+		: undefined;
+	const scenarioIds = Array.isArray(input.scenarioIds)
+		? input.scenarioIds.filter((value): value is string => typeof value === "string")
+		: undefined;
+	const rate = typeof input.speechRate === "number" && Number.isFinite(input.speechRate) ? input.speechRate : undefined;
+	const deadline = typeof input.safetyDeadlineMs === "number" && Number.isFinite(input.safetyDeadlineMs) ? input.safetyDeadlineMs : undefined;
+	const matrix = buildMatrix({
+		...(policies ? { policies } : {}),
+		...(delays ? { delays } : {}),
+		...(scenarioIds ? { scenarioIds } : {}),
+		...(rate === undefined ? {} : { speechRate: rate }),
+		...(deadline === undefined ? {} : { safetyDeadlineMs: deadline }),
+	});
+	json(res, 200, matrix);
+}
+
 async function main(): Promise<void> {
 	if (PASSCODE.length < 3) throw new Error("VLM_TRIAL_PASSCODE must contain at least 3 characters");
 	if (!Number.isInteger(PORT) || PORT < 1024 || PORT > 65535) throw new Error("VLM_TRIAL_PORT must be an integer from 1024 to 65535");
@@ -1209,6 +1386,35 @@ async function main(): Promise<void> {
 					handleState(res, session.id);
 					return;
 				}
+				// Replay endpoints expose recorded frames and events, so they are behind the
+				// same passcode as the live trial instead of being a second way in.
+				if (pathname === "/api/sim/scenarios") {
+					if (!sameOrigin(req)) { json(res, 403, { error: "Cross-origin request rejected" }); return; }
+					const session = authorized(req, res);
+					if (!session) return;
+					rateLimit(session);
+					handleSimScenarios(res);
+					return;
+				}
+				if (pathname === "/api/sessions" || pathname.startsWith("/api/sessions/")) {
+					if (!sameOrigin(req)) { json(res, 403, { error: "Cross-origin request rejected" }); return; }
+					const session = authorized(req, res);
+					if (!session) return;
+					rateLimit(session);
+					if (pathname === "/api/sessions") { await handleSessionList(res); return; }
+					const parts = pathname.slice("/api/sessions/".length).split("/");
+					let sessionId = "";
+					try { sessionId = decodeURIComponent(parts[0] ?? ""); } catch { sessionId = ""; }
+					if (parts.length === 2 && parts[1] === "events") { await handleSessionReplay(sessionId, res); return; }
+					if (parts.length === 3 && parts[1] === "frame") {
+						let frameName = "";
+						try { frameName = decodeURIComponent(parts[2] ?? ""); } catch { frameName = ""; }
+						await serveSessionFrame(sessionId, frameName, res);
+						return;
+					}
+					json(res, 404, { error: "Not found" });
+					return;
+				}
 				if (pathname === "/report" || pathname === "/report/" || pathname.startsWith("/report/")) { await serveReport(pathname, res); return; }
 				if (pathname === "/ca" || pathname === "/vlm-local-ca.cer") { await serveCa(req, pathname, res); return; }
 				await serveStatic(pathname, res); return;
@@ -1220,6 +1426,8 @@ async function main(): Promise<void> {
 			const session = authorized(req, res);
 			if (!session) return;
 			rateLimit(session);
+			if (pathname === "/api/sim/arbiter") { await handleSimArbiter(req, res); return; }
+			if (pathname === "/api/sim/matrix") { await handleSimMatrix(req, res); return; }
 			if (pathname === "/api/live/batch") { await handleLiveBatch(req, res, session); return; }
 			if (pathname === "/api/arbiter") { await handleArbiter(req, res, session); return; }
 			if (pathname === "/api/hazard") {

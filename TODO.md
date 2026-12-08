@@ -49,7 +49,10 @@
 - [x] 仲裁的重复抑制分层：`latchKey` 按 3 秒提醒间隔放开；相同文本 15 秒内不重复；**安全行不再受按类型的 1.5 秒冷却约束**（该冷却会把两条不同的危险里后一条静默丢弃）。提交 `6203e02`。
 - [x] 计数自洽校验：`spoken + neverSpoken == arrivals` 不成立时 `simulatePolicy` 直接抛错。
 - [ ] **真机一次连续行走的漏报检查**：需要 `QWEN_API_KEY`，按 `--limit` 控制付费调用次数；重点看漏报（标为危险却判定安全），不是误报。目前误报／漏报数据仍为 **0**，未拿到人工标注，不能说安全能力已验收。
-- [ ] 危险候选的 `latchKey` 在生产链路里是否真的被赋值：`events.jsonl` 里现有记录的 `latchKey` 全为 undefined，说明去重实际走的是文本窗口，需要核实。
+- [x] 危险候选的 `latchKey` 在生产链路里是否真的被赋值：核实 `hazard-watch.ts`、`web/app.js` 与 `trial-server.ts` 均已传递，但 `handleArbiter` 写入 `events.jsonl` 时漏掉了 `latchKey`，已补齐写入 `details.latchKey`。
+- [x] **危险洪峰的尾部丢失与短句压缩缓解**：新增 `safety-compact` 策略（安全警告去掉冗余前缀并压缩至 ≤6 字），接入 `POLICY_VARIANTS` 与 `/sim`。在 9 场景 × 3 延迟（0/800/1600ms）矩阵下，安全丢失由 6 降至 4，未及时送达由 17 降至 13（`hazard-flood` 0ms 延迟 0 丢失，`latch-reminder` 1600ms 延迟 0 迟到）。
+- [x] **用户追问被同类冷却吃掉**：`createSafetyFirstPolicy` 豁免用户显式请求（`kind === "task" && source === "request"`）的 `kind-cooldown`（保留 `duplicate-text` 防重复），`safety-first-oldcooldown` 保留旧行为用于 `/sim` 消融对比。`test:sim` 58/58 通过。
+- [x] **「没丢」不等于「及时」**：安全行新增送达上限判据 `safetyDeadlineMs`（默认 2000ms，可 500–6000ms 调）。播出的安全行按「检出→可听」拆成 `safetyInTime` 与 `safetyLate`，并要求 `safetyInTime + safetyLate + safetyNeverSpoken == arrivals.safety`；`safetyUndelivered = safetyLostStrict + safetyLate` 才是「用户没拿到可用警告」的数。`hazard-while-safety` 在 1600ms 起播下 4740ms 才出声的那条现在计入 `safetyLate`，不再被当作成功。`/sim` 页面可直接改上限，汇总拆成「安全未送达 / 未播 / 迟到」。
 
 ---
 
@@ -87,3 +90,67 @@
 ```powershell
 $env:VLM_TRIAL_PASSCODE="zpf"; npm.cmd run trial:web
 ```
+
+---
+
+## 六、2026-11-24 借鉴公开项目（演示与工程化，不动安全链路）
+
+参照 `github.com/F010110/first-sight`（三摄 + SSE + 演示模式）。只借工程与演示做法，不借它的语音链路——那条链路没有优先级、抢占与去重，直接替换会削弱本线核心资产。
+
+已完成：
+
+- [x] **演示模式**：`web/index.html` 顶部「演示模式」按钮，`web/app.js` 的 `setDemoMode()` 切换 `body.demo-mode` 并同步 `?demo=1`，`web/style.css` 隐藏设置/诊断/反馈/相机控制、放大画面与播报行。退出后控件原样回来。
+- [x] **网页版会话回放 `/replay`**：`src/replay-index.ts`（纯函数：会话 id/帧名白名单、JSONL 坏行计数、会话索引、最近帧）＋ `src/replay-index.test.ts`；`src/trial-server.ts` 新增 `GET /api/sessions`、`GET /api/sessions/<id>/events`、`GET /api/sessions/<id>/frame/<name>`，全部要口令；`web/replay.html` / `replay.js` / `replay.css` 提供时间轴、逐帧、播放与键盘步进。只读，不写任何记录。
+- [x] **门禁**：`package.json` 新增 `test:replay`、`test:docs`（把此前未被引用的 `scripts/check-doc-links.py` 接进 npm）、`check`（typecheck + hazard + place + replay + docs）、`demo` / `demo:tunnel` 别名。
+- [x] **README**：1.3 改成「先选网络路径」决策表（局域网 CA / cloudflared 隧道），1.5 补演示模式，1.6 补 `/replay`，2.5 补三个回放接口，3 补 `check`。
+
+验证结果：
+
+- `npm run check` 通过：typecheck；`test:hazard` 37/37；`test:place` 通过；`test:replay` 8/8；`test:docs` 通过。
+- 接口冒烟（本地 8799 端口、临时口令）：`/api/login` 200；`/api/sessions` 200（24 个会话，23 个有帧）；`/api/sessions/<id>/events` 200（10 事件 / 45 帧 / 坏行 0）；`frame-*.jpg` 200 `image/jpeg`；`../` 路径 404；未带 token 401。
+
+未做（按需再排）：
+
+- [ ] **SSE 推送通道**：可降低危险候选的轮询延迟，但属于安全链路改动——必须先做「推送挂了自动退回 1 秒轮询」的兜底，并跑 `sim:arbiter` 回归，不单独上线。
+- [ ] **前端拆分 `shared.js`**：优先只抽 `shared-tts.js`（播报队列、回声阈值、20 秒看门狗）与 `shared-log.js`，抽出来才能用 `node --test` 覆盖，不做全量重构。
+- [ ] **`read`（OCR）请求类型**：对视障用户是高频刚需，且字符级可量化，能补上「评测口径」里最好量的一块；需在 `request-agent` 加 kind 并定低置信度话术。
+- [ ] `/replay` 只在桌面端做了接口冒烟，尚未在手机上实测触摸操作与长会话（>3000 帧）性能。
+
+---
+
+## 七、2026-11-24 调度模拟器 `/sim`
+
+目的：把「谁先说、谁打断谁、谁过期」从表格变成可以逐秒看的东西，答辩和自查用同一个入口。
+
+- [x] `src/sim/arbiter-timeline.ts`：重走 `simulatePolicy` 的循环，记录到达/开始播/被打断/播完/丢弃的时刻与声道区间；指标仍由 `simulatePolicy` 计算，避免两套数字。
+- [x] 9 个构造场景 × 3 个策略（现行 / 旧冷却消融 / FIFO）＋ 自定义起播延迟（0–3000ms）。
+- [x] `src/sim/arbiter-timeline.test.ts` 37 项：逐条比对时间轴与指标的最终结果和可听时刻、声道区间不重叠、被打断片段不越界，以及抢占/持续危险 3 秒提醒/危险洪峰/排队过期/队列满/追问冷却的行为断言。
+- [x] 服务端 `GET /api/sim/scenarios`、`POST /api/sim/arbiter`（需口令、零模型费用、策略数上限 2、场景 id 白名单）。
+- [x] 前端 `web/sim.html` / `sim.js` / `sim.css`：双策略并排、声道条、等待/播报/过期区间、逐事件决策记录、拖动与 0.5×–4× 播放、空格/方向键控制。
+
+验证：`npm run check` 通过（`test:sim` 37/37）；接口冒烟 `anon 401`、`scenarios 9`、`hazard-mid-answer` 双策略 200（safety-first 3 段声道、丢失 0、最大安全延迟 800ms；FIFO 丢失 1、无安全播报）、未知场景 400、`/sim` 200。
+
+由模拟器直接暴露的两个真实问题已登记在第二节：危险洪峰尾部丢失、用户追问被同类冷却吃掉。
+
+### 7.1 第二轮：跑数据后补的能力
+
+- [x] **`reasonDetail`**：`createSafetyFirstPolicy` 把「是否允许重播」和「为什么不允许」收敛到同一个 `blockingRule()`，避免解释与判定脱钩；`decideUtterance` 在冷却丢弃时写入 `kind-cooldown` / `duplicate-text` / `latch-reminder-interval`，`events.jsonl` 的 `arbiter_decision.details` 因此多一个字段（旧记录没有，读取容错）。
+- [x] **语速倍数**：`estimateSpeechMs(text, rate)` + `SimulateOptions.speechRate`，`/sim` 可用 0.5–2 倍跑动画与网格；默认 1，另给了 0.8/1/1.3 三档。
+- [x] **`src/sim/arbiter-matrix.ts`**：场景 × 策略 × 起播延迟的网格 + 聚合 + CSV；CLI `npm run sim:matrix -- --delays 0,800,1600 --rate 1.3 --csv run/x.csv`；`POST /api/sim/matrix`（上限 3 策略 × 6 延迟）。
+- [x] **`/sim` 数据面板**：两种视图（当前场景 × 延迟阶梯 / 全场景 × 策略），单元格显示 `丢/严/最坏延迟`，可下载 CSV；当最坏安全延迟超过安全 TTL 时直接标黄并换算成米数。
+- [x] 日志显示队列深度；丢弃原因按 `reasonDetail` 展示。
+
+已跑出的数字（`npm run sim:matrix`，构造场景，非用户研究）：
+
+| 策略 | 丢失（27 格） | 打断 | 最坏安全延迟 |
+|---|---|---|---|
+| safety-first | 6 | 6 | 4740ms |
+| fifo | 20 | 0 | 5200ms |
+| safety-first ×1.3 语速 | 8 | 6 | 5292ms |
+| fifo ×1.3 语速 | 23 | 0 | 5520ms |
+
+- `hazard-flood` 在 0/800/1600ms 起播延迟下丢 1/2/3 条（共 5 条）——起播延迟是安全变量。
+- `latch-reminder` 在三档延迟下丢 2/4/5 条（共 8 条）——FIFO 没有提醒间隔。
+- 新增待办：「没丢不等于及时」（第二节），需要给安全行加延迟上限判据。
+
+验证：`npm run check` 通过（`test:sim` 47/47，含 9 场景 × 3 策略的一致性、矩阵上限、语速单调性、CSV 行数）；接口冒烟 `matrix 200 / 54 格`、`arbiter 200 rate=1.3 reasonDetail=kind-cooldown`。

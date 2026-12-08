@@ -1,0 +1,18 @@
+{
+	"name": "先声 Warnfirst · 安全优先语音助理",
+	"short_name": "先声",
+	"description": "第一视角安全优先语音助理（纯端侧独立运行）",
+	"start_url": "./index.html",
+	"display": "standalone",
+	"orientation": "portrait",
+	"background_color": "#0f172a",
+	"theme_color": "#0f172a",
+	"icons": [
+		{
+			"src": "./icon.svg",
+			"sizes": "any",
+			"type": "image/svg+xml",
+			"purpose": "any maskable"
+		}
+	]
+}

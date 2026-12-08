@@ -9,10 +9,18 @@
   "scripts": {
     "test:place": "npm run build && node --test dist/agent/place-memory.test.js dist/agent/place-candidates.test.js dist/agent/scene-agent.test.js",
     "test:hazard": "npm run build && node --test dist/agent/hazard-watch.test.js dist/agent/response-arbiter.test.js dist/agent/hazard-check.test.js dist/agent/hazard-replay.test.js",
+    "test:replay": "npm run build && node --test dist/replay-index.test.js",
+    "test:sim": "npm run build && node --test dist/sim/arbiter-timeline.test.js dist/sim/arbiter-matrix.test.js",
+    "sim:matrix": "npm run build && node dist/sim/arbiter-matrix.js",
+    "test:docs": "python scripts/check-doc-links.py",
+    "check": "npm run typecheck && npm run test:hazard && npm run test:place && npm run test:replay && npm run test:sim && npm run test:docs",
+    "demo": "npm run trial:web",
+    "demo:tunnel": "npm run trial:qr",
     "sim:hazard:replay": "npm run build && node dist/sim/hazard-replay.js",
     "sim:arbiter": "npm run build && node dist/sim/arbiter-compare.js",
     "sim:arbiter:sweep": "npm run build && node dist/sim/arbiter-sweep.js",
     "build": "tsc --noEmit false --outDir dist",
+    "build:app": "npm run build && node scripts/build-mobile-app.mjs",
     "harness:sample": "npm run build && node --use-env-proxy dist/run-sample.js",
     "harness:cases": "npm run build && node --use-env-proxy dist/run-cases.js",
     "harness:feedback": "npm run build && node dist/record-feedback.js",
@@ -27,7 +35,8 @@
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.85.1",
-    "@earendil-works/pi-ai": "0.85.1"
+    "@earendil-works/pi-ai": "0.85.1",
+    "pdfjs-dist": "^4.6.82"
   },
   "devDependencies": {
     "@types/qrcode": "^1.5.6",

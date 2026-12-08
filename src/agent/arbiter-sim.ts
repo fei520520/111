@@ -43,14 +43,36 @@ export const DEFAULT_TTL_MS: Record<UtteranceKind, number> = { safety: 4000, cla
 export const START_DELAY_MS = 800;
 
 /**
+ * A safety warning audible later than this is counted as not delivered in time.
+ *
+ * Stated judgement, not a measurement: the synthesis floor is ~0.8s, and 2s leaves roughly one
+ * walking step of slack (1.3 m/s ≈ 2.6m). It does not redefine `safetyLost`; it is reported as a
+ * separate count, because reports and recorded sessions from before 2026-11-24 were computed under
+ * the old definition and silently changing it would make them incomparable.
+ */
+export const SAFETY_DELIVERY_DEADLINE_MS = 2_000;
+
+/**
  * Speech duration estimate.
  *
  * From real synthesis: 21 characters produced 3.4s of audio at 1.25x, i.e. ~2.7s of playback. The fit
  * `400 + 120 * chars` gives 2.9s for that line; the floor keeps very short lines from vanishing.
+ *
+ * `rate` scales the estimate: 1.3 stands for a slower voice or a slower device. A policy that only
+ * keeps safety when synthesis is fast has not kept safety, so this is a knob a sweep has to vary.
  */
-export function estimateSpeechMs(text: string): number {
-	return Math.max(600, 400 + 120 * (text || "").length);
+export function estimateSpeechMs(text: string, rate = 1): number {
+	const base = Math.max(600, 400 + 120 * (text || "").length);
+	return Math.round(base * rate);
 }
+
+export function spokenTextForPolicy(utterance: Utterance, policy: ArbiterPolicy): string {
+	return policy.formatSpokenText ? policy.formatSpokenText(utterance) : utterance.text;
+}
+
+export const DEFAULT_SPEECH_RATE = 1;
+/** Plausible spread from device, voice and network; 1.3 was the slowest observed synthesis. */
+export const SPEECH_RATES = [0.8, 1, 1.3];
 
 export type Outcome = "spoken" | "interrupted" | "dropped-expired" | "dropped-cooldown" | "dropped-queue-full" | "never-spoken";
 
@@ -99,6 +121,20 @@ export interface PolicyMetrics {
 	 * policy that suppresses aggressively, which is exactly the failure this system must not have.
 	 */
 	safetyLostStrict: number;
+	/**
+	 * Safety lines that did become audible, split by whether they made it inside the delivery
+	 * deadline. `safetyLost` only counts lines that never sounded at all, so a warning that arrived
+	 * 4.7s late used to look like a success; these two counts make that visible.
+	 */
+	safetyInTime: number;
+	safetyLate: number;
+	/**
+	 * `safetyLostStrict + safetyLate`: the count a user would recognise as "I did not get a usable
+	 * warning". Kept separate from `safetyLost` so older reports stay comparable.
+	 */
+	safetyUndelivered: number;
+	/** Deadline used for the split above, so a saved report states its own criterion. */
+	safetyDeadlineMs: number;
 	records: ReplayRecord[];
 }
 
@@ -121,10 +157,19 @@ export interface SimulateOptions {
 	 * a policy that only wins when synthesis is instant has not won anything.
 	 */
 	startDelayMs?: number;
+	/**
+	 * Multiplier on the speech-duration estimate. 1 is the measured fit; 1.3 stands for a slower
+	 * voice, a slower device or a longer sentence than the character count suggests.
+	 */
+	speechRate?: number;
+	/** Overrides `SAFETY_DELIVERY_DEADLINE_MS`; saved reports carry the value they used. */
+	safetyDeadlineMs?: number;
 }
 
 export function simulatePolicy(trace: Utterance[], policy: ArbiterPolicy, options: SimulateOptions = {}): PolicyMetrics {
 	const startDelayMs = options.startDelayMs ?? START_DELAY_MS;
+	const speechRate = options.speechRate ?? DEFAULT_SPEECH_RATE;
+	const safetyDeadlineMs = options.safetyDeadlineMs ?? SAFETY_DELIVERY_DEADLINE_MS;
 	const ordered = [...trace].sort((a, b) => a.createdAtMs - b.createdAtMs);
 	let state: ArbiterState = createArbiterState();
 	let busyUntil = -Infinity;
@@ -143,6 +188,10 @@ export function simulatePolicy(trace: Utterance[], policy: ArbiterPolicy, option
 		safetyDedupedUnmatched: 0,
 		safetyLost: 0,
 		safetyLostStrict: 0,
+		safetyInTime: 0,
+		safetyLate: 0,
+		safetyUndelivered: 0,
+		safetyDeadlineMs,
 		records: [],
 	};
 	const records = new Map<string, ReplayRecord>();
@@ -170,7 +219,7 @@ export function simulatePolicy(trace: Utterance[], policy: ArbiterPolicy, option
 	const startSpeaking = (utterance: Utterance, at: number): void => {
 		state = markSpoken(state, utterance, at);
 		const audibleAt = at + startDelayMs;
-		busyUntil = audibleAt + estimateSpeechMs(utterance.text);
+		busyUntil = audibleAt + estimateSpeechMs(spokenTextForPolicy(utterance, policy), speechRate);
 		const entry = record(utterance);
 		entry.outcome = "spoken";
 		// Keep the first audible moment: that is the latency the listener actually experienced, and
@@ -293,6 +342,18 @@ export function simulatePolicy(trace: Utterance[], policy: ArbiterPolicy, option
 	}
 	metrics.safetyNeverSpoken = metrics.neverSpoken.safety;
 	metrics.safetyLostStrict = metrics.safetyLost + metrics.safetyDedupedUnmatched;
+	// A warning that sounded 4.7s after detection is not a delivered warning. Splitting the spoken
+	// hazards by deadline keeps `safetyLost` comparable with earlier reports while making the delay
+	// cost visible; a line counts once, and the three buckets must add up to the arrivals.
+	for (const tracked of records.values()) {
+		if (tracked.kind !== "safety" || tracked.outcome !== "spoken" || tracked.audibleAtMs === null) continue;
+		if (tracked.audibleAtMs - tracked.arrivalMs <= safetyDeadlineMs) metrics.safetyInTime += 1;
+		else metrics.safetyLate += 1;
+	}
+	metrics.safetyUndelivered = metrics.safetyLostStrict + metrics.safetyLate;
+	if (metrics.safetyInTime + metrics.safetyLate + metrics.safetyNeverSpoken !== metrics.arrivals.safety) {
+		throw new Error(`${policy.name}: 安全行时间口径不自洽（按时 ${metrics.safetyInTime} + 迟到 ${metrics.safetyLate} + 未播 ${metrics.safetyNeverSpoken} ≠ 到达 ${metrics.arrivals.safety}）`);
+	}
 	metrics.records = [...records.values()].sort((a, b) => a.arrivalMs - b.arrivalMs);
 	return metrics;
 }
@@ -310,7 +371,12 @@ export interface PolicyComparison {
  * the change remains reproducible instead of living only in a commit message. The variant comes from
  * `createSafetyFirstPolicy`, so it cannot drift from the real implementation.
  */
-export const POLICY_VARIANTS = [safetyFirstPolicy, createSafetyFirstPolicy({ safetyKindCooldown: true, name: "safety-first-oldcooldown" }), fifoPolicy];
+export const POLICY_VARIANTS = [
+	safetyFirstPolicy,
+	createSafetyFirstPolicy({ maxSafetyChars: 6, name: "safety-compact" }),
+	createSafetyFirstPolicy({ safetyKindCooldown: true, userRequestKindCooldown: true, name: "safety-first-oldcooldown" }),
+	fifoPolicy,
+];
 
 export function comparePolicies(
 	trace: Utterance[],

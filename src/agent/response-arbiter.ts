@@ -63,6 +63,14 @@ export interface ArbiterRecord {
 	priority: number;
 	action: ArbiterAction;
 	reason: string;
+	/**
+	 * Which repeat rule fired, when `reason` is "cooldown-or-duplicate".
+	 *
+	 * "the same sentence was just said" and "this kind has spoken too recently" are different
+	 * failures: the first is duplicate control, the second can swallow a new question. Keeping them
+	 * as one string made both uncountable in the logs, so every drop now carries the specific rule.
+	 */
+	reasonDetail: string | null;
 	preemptedId: string | null;
 	evictedId: string | null;
 	queueDepth: number;
@@ -72,6 +80,8 @@ export interface ArbiterRecord {
 export interface ArbiterDecision {
 	action: ArbiterAction;
 	reason: string;
+	/** Specific rule behind a "cooldown-or-duplicate" drop; null otherwise. */
+	reasonDetail: string | null;
 	/** Utterance the client should speak now (null = say nothing). */
 	speak: Utterance | null;
 	/** Id of the utterance that gets interrupted, when the action is "replace". */
@@ -96,6 +106,16 @@ export interface ArbiterPolicy {
 	shouldPreempt(candidate: Utterance, speaking: SpokenRecord): boolean;
 	/** May `candidate` be spoken given what was recently spoken? */
 	repeatAllowed(candidate: Utterance, recent: SpokenRecord[], nowMs: number, limits: ArbiterLimits): boolean;
+	/**
+	 * Optional: name the rule that blocked a repeat. Called only after `repeatAllowed` returned
+	 * false, so implementing it cannot change any decision — it only makes the log specific.
+	 */
+	explainRepeat?(candidate: Utterance, recent: SpokenRecord[], nowMs: number, limits: ArbiterLimits): string | null;
+	/**
+	 * Optional: rewrite spoken text before playback (e.g. compressing safety warnings under flood).
+	 * Kept on the policy so both the simulator and timeline use the exact same duration model.
+	 */
+	formatSpokenText?(utterance: Utterance): string;
 }
 
 /** Smaller number = more urgent. */
@@ -125,6 +145,18 @@ export interface SafetyFirstOptions {
 	 * On: the pre-2026-10-29 behaviour, kept so the ablation stays measurable.
 	 */
 	safetyKindCooldown?: boolean;
+	/**
+	 * Whether the generic per-kind cooldown also applies to explicit user requests (`source === "request"`).
+	 *
+	 * Off (the default): a user's follow-up question arriving within 3s of the previous answer is queued
+	 * instead of silently dropped as `kind-cooldown`. Identical text is still deduplicated.
+	 */
+	userRequestKindCooldown?: boolean;
+	/**
+	 * Optional character cap for `safety` utterances (e.g. 6 chars) to cut channel occupancy during
+	 * hazard floods and reduce tail TTL expiry / late delivery.
+	 */
+	maxSafetyChars?: number;
 	/** Name used in reports and logs. Defaults to "safety-first". */
 	name?: string;
 }
@@ -132,32 +164,53 @@ export interface SafetyFirstOptions {
 /** Default schedule: a more urgent kind may interrupt a less urgent one. */
 export function createSafetyFirstPolicy(options: SafetyFirstOptions = {}): ArbiterPolicy {
 	const safetyKindCooldown = options.safetyKindCooldown ?? false;
+	const userRequestKindCooldown = options.userRequestKindCooldown ?? false;
+	const maxSafetyChars = typeof options.maxSafetyChars === "number" && options.maxSafetyChars > 0 ? Math.floor(options.maxSafetyChars) : null;
+	/**
+	 * One implementation for both "may this speak" and "why not", so the explanation cannot drift
+	 * from the decision. Returns the blocking rule, or null when the candidate is allowed.
+	 */
+	const blockingRule = (candidate: Utterance, recent: SpokenRecord[], nowMs: number, limits: ArbiterLimits): string | null => {
+		// A keyed danger is throttled by its own reminder interval instead of the generic cooldown:
+		// silence while the user keeps walking toward the same step is exactly what must not happen.
+		if (candidate.latchKey) {
+			let newest = -1;
+			for (const record of recent) {
+				if (record.utterance.latchKey !== candidate.latchKey) continue;
+				if (nowMs - record.atMs >= limits.recentWindowMs) continue;
+				if (record.atMs > newest) newest = record.atMs;
+			}
+			if (newest >= 0) return nowMs - newest >= HAZARD_REMINDER_MS ? null : "latch-reminder-interval";
+		}
+		const cooldown = COOLDOWN_MS[candidate.kind];
+		const isUserRequest = candidate.kind === "task" && candidate.source === "request";
+		const kindCooldownApplies =
+			(safetyKindCooldown || candidate.kind !== "safety") &&
+			(userRequestKindCooldown || !isUserRequest);
+		const text = candidate.text.trim();
+		for (const record of recent) {
+			const age = nowMs - record.atMs;
+			if (age >= limits.recentWindowMs) continue;
+			if (kindCooldownApplies && record.utterance.kind === candidate.kind && age < cooldown) return "kind-cooldown";
+			if (age < limits.duplicateTextWindowMs && record.utterance.text.trim() === text) return "duplicate-text";
+		}
+		return null;
+	};
 	return {
 		name: options.name ?? "safety-first",
 		shouldPreempt: (candidate, speaking) => PREEMPTIVE[candidate.kind] && PRIORITY[candidate.kind] < PRIORITY[speaking.utterance.kind],
-		repeatAllowed: (candidate, recent, nowMs, limits) => {
-			// A keyed danger is throttled by its own reminder interval instead of the generic cooldown:
-			// silence while the user keeps walking toward the same step is exactly what must not happen.
-			if (candidate.latchKey) {
-				let newest = -1;
-				for (const record of recent) {
-					if (record.utterance.latchKey !== candidate.latchKey) continue;
-					if (nowMs - record.atMs >= limits.recentWindowMs) continue;
-					if (record.atMs > newest) newest = record.atMs;
-				}
-				if (newest >= 0) return nowMs - newest >= HAZARD_REMINDER_MS;
-			}
-			const cooldown = COOLDOWN_MS[candidate.kind];
-			const kindCooldownApplies = safetyKindCooldown || candidate.kind !== "safety";
-			const text = candidate.text.trim();
-			for (const record of recent) {
-				const age = nowMs - record.atMs;
-				if (age >= limits.recentWindowMs) continue;
-				if (kindCooldownApplies && record.utterance.kind === candidate.kind && age < cooldown) return false;
-				if (age < limits.duplicateTextWindowMs && record.utterance.text.trim() === text) return false;
-			}
-			return true;
-		},
+		repeatAllowed: (candidate, recent, nowMs, limits) => blockingRule(candidate, recent, nowMs, limits) === null,
+		explainRepeat: blockingRule,
+		...(maxSafetyChars === null
+			? {}
+			: {
+					formatSpokenText: (utterance: Utterance) => {
+						if (utterance.kind !== "safety") return utterance.text;
+						const stripped = utterance.text.trim().replace(/^(?:小心|注意|请)[，,、\s]*/, "");
+						const base = stripped || utterance.text.trim();
+						return base.slice(0, maxSafetyChars);
+					},
+				}),
 	};
 }
 
@@ -209,18 +262,23 @@ export function decideUtterance(
 		preemptedId: string | null = null,
 		resume: Utterance | null = null,
 		evictedId: string | null = null,
+		reasonDetail: string | null = null,
 	): ArbiterDecision => ({
 		action,
 		reason,
+		reasonDetail,
 		speak,
 		preemptedId,
 		resume,
 		nextState: { ...state, pending: nextPending },
-		record: { candidateId: candidate.id, kind: candidate.kind, priority, action, reason, preemptedId, evictedId, queueDepth: nextPending.length, nowMs },
+		record: { candidateId: candidate.id, kind: candidate.kind, priority, action, reason, reasonDetail, preemptedId, evictedId, queueDepth: nextPending.length, nowMs },
 	});
 
 	if (isExpired(candidate, nowMs)) return decision("drop", "expired", null, pending);
-	if (!policy.repeatAllowed(candidate, state.recent, nowMs, limits)) return decision("drop", "cooldown-or-duplicate", null, pending);
+	if (!policy.repeatAllowed(candidate, state.recent, nowMs, limits)) {
+		const detail = policy.explainRepeat?.(candidate, state.recent, nowMs, limits) ?? null;
+		return decision("drop", "cooldown-or-duplicate", null, pending, null, null, null, detail);
+	}
 
 	// Nothing is being spoken: take the channel.
 	if (!state.speaking) return decision("speak", "channel-idle", candidate, pending);

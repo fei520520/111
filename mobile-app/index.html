@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+	<meta name="theme-color" content="#0f172a" />
+	<meta name="apple-mobile-web-app-capable" content="yes" />
+	<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+	<title>先声 Warnfirst · 安全优先语音助理</title>
+	<link rel="manifest" href="./manifest.json" />
+	<link rel="icon" href="./icon.svg" type="image/svg+xml" />
+	<link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+	<header class="topbar">
+		<div class="brand">
+			<span class="dot" id="statusDot"></span>
+			<div>
+				<div class="brand-title">先声 Warnfirst</div>
+				<div class="brand-sub" id="policyBadge">安全优先（现行）</div>
+			</div>
+		</div>
+		<button class="btn-ghost" id="btnMute" aria-label="静音切换">🔊 语音开</button>
+	</header>
+
+	<main class="viewport">
+		<!-- Tab 1: 实时辅助 -->
+		<section class="tab-panel active" id="tab-live">
+			<div class="camera-box">
+				<video id="cameraVideo" playsinline autoplay muted></video>
+				<canvas id="captureCanvas" hidden></canvas>
+				<div class="camera-placeholder" id="cameraPlaceholder">
+					<div class="ph-icon">📷</div>
+					<div class="ph-text">点击下方开启摄像头</div>
+					<div class="ph-hint">纯端侧独立运行 · 无需连接电脑</div>
+				</div>
+				<div class="hazard-banner hidden" id="hazardBanner"></div>
+			</div>
+
+			<div class="speech-card">
+				<div class="speech-meta">
+					<span class="tag" id="speechKindTag">待机</span>
+					<span class="queue-info" id="queueInfo">队列 0</span>
+				</div>
+				<div class="speech-text" id="speechText">等待启动摄像头或发起提问…</div>
+			</div>
+
+			<div class="controls-row">
+				<button class="btn-primary" id="btnCamera">开启摄像头</button>
+				<button class="btn-secondary" id="btnHazardLoop" disabled>开启危险巡检</button>
+			</div>
+
+			<div class="ask-bar">
+				<input type="text" id="askInput" placeholder="问前方画面（如：前面有什么？）" />
+				<button class="btn-icon" id="btnVoiceAsk" title="语音提问">🎤</button>
+				<button class="btn-primary btn-sm" id="btnSendAsk">提问</button>
+			</div>
+
+			<div class="log-panel">
+				<div class="log-header">
+					<span>声道仲裁日志（本地 ResponseArbiter）</span>
+					<button class="btn-link" id="btnClearLog">清空</button>
+				</div>
+				<ul class="log-list" id="logList"></ul>
+			</div>
+		</section>
+
+		<!-- Tab 2: 离线演练 -->
+		<section class="tab-panel" id="tab-drill">
+			<div class="card">
+				<h3>离线声道抢占演练（零网络依赖）</h3>
+				<p class="desc">直接调用同源 <code>response-arbiter.js</code> + 手机原生 TTS，现场可听出抢占打断与续播效果。</p>
+				<div class="drill-grid">
+					<button class="btn-danger" id="btnDrillPreempt">⚡ 长回答中途来危险（抢占 + 续播）</button>
+					<button class="btn-secondary" id="btnDrillFlood">🌊 危险洪峰测试（2 秒 5 条危险）</button>
+					<button class="btn-secondary" id="btnDrillFollowUp">💬 用户连续追问（验证不被冷却吃掉）</button>
+					<button class="btn-ghost" id="btnDrillStop">⏹ 停止当前播报并清空队列</button>
+				</div>
+			</div>
+
+			<div class="card">
+				<h3>实时策略切换</h3>
+				<p class="desc">切换后立即生效，可对比不同策略在相同演练下的语音表现。</p>
+				<div class="policy-list" id="drillPolicyList">
+					<label class="radio-row"><input type="radio" name="drillPolicy" value="safety-first" checked /><span><b>安全优先（现行）</b>：危险抢占回答、追问不被冷却吃掉</span></label>
+					<label class="radio-row"><input type="radio" name="drillPolicy" value="safety-compact" /><span><b>安全优先（短句压缩 ≤6 字）</b>：洪峰场景大幅减少丢失</span></label>
+					<label class="radio-row"><input type="radio" name="drillPolicy" value="fifo" /><span><b>FIFO 基线</b>：不抢占、不去重（用于答辩对比）</span></label>
+				</div>
+			</div>
+		</section>
+
+		<!-- Tab 3: 设置 -->
+		<section class="tab-panel" id="tab-settings">
+			<div class="card">
+				<h3>模型与 API 配置（仅保存在本机）</h3>
+				<p class="desc">纯端侧直连 Qwen 多模态接口，无需电脑服务端。</p>
+				<label class="field">
+					<span>API Base URL</span>
+					<input type="url" id="cfgBaseUrl" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" />
+				</label>
+				<label class="field">
+					<span>API Key</span>
+					<input type="password" id="cfgApiKey" placeholder="sk-..." />
+				</label>
+				<label class="field">
+					<span>多模态模型名称</span>
+					<input type="text" id="cfgModel" placeholder="qwen-vl-plus" />
+				</label>
+				<label class="field">
+					<span>危险巡检间隔（秒）</span>
+					<input type="number" id="cfgInterval" min="2" max="15" step="1" />
+				</label>
+				<button class="btn-primary full-width" id="btnSaveConfig">保存配置</button>
+				<div class="save-hint" id="saveHint"></div>
+			</div>
+
+			<div class="card">
+				<h3>关于先声 Warnfirst</h3>
+				<p class="desc">版本：v1.1.0-standalone · 核心调度引擎 <code>response-arbiter.js</code> 与 <code>hazard-watch.js</code> 由主仓 TypeScript 源码直接同步。</p>
+			</div>
+		</section>
+	</main>
+
+	<nav class="tabbar">
+		<button class="tab-btn active" data-tab="tab-live"><span>📷</span><b>实时辅助</b></button>
+		<button class="tab-btn" data-tab="tab-drill"><span>⚡</span><b>离线演练</b></button>
+		<button class="tab-btn" data-tab="tab-settings"><span>⚙️</span><b>设置</b></button>
+	</nav>
+
+	<script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+{
+	"appId": "com.warnfirst.app",
+	"appName": "先声 Warnfirst",
+	"webDir": "mobile-app",
+	"bundledWebRuntime": false,
+	"server": {
+		"androidScheme": "https"
+	}
+}

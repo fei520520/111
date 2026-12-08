@@ -115,3 +115,25 @@ footer { font-size: 11px; line-height: 1.5; text-align: center; padding: 6px 12p
 .result-details > summary { color: #aebbd0; font-size: 13px; cursor: pointer; }
 .ask-card .button-row { margin-top: 10px; }
 .diagnostics { white-space: pre-line; margin-top: 12px; padding: 10px 12px; border: 1px solid #2b3a52; border-radius: 10px; background: #0c1527; color: #a9b8cd; font-size: 12.5px; line-height: 1.6; }
+
+/* Header tools + presentation mode */
+.header-tools { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+button.ghost { min-height: 32px; padding: 0 10px; border-color: #2f4260; background: #16233a; color: #cfe0f5; font-size: 12px; }
+a.ghost-link { font-size: 12px; font-weight: 700; text-decoration: none; padding: 7px 10px; border: 1px solid #2f4260; border-radius: 10px; background: #16233a; color: #cfe0f5; }
+body.demo-mode .shell { width: min(100%, 1100px); }
+body.demo-mode .app-header { padding-bottom: 8px; }
+body.demo-mode .app-header .muted,
+body.demo-mode .advanced-settings,
+body.demo-mode .result-details,
+body.demo-mode .button-row,
+body.demo-mode .probe-link,
+body.demo-mode .thumbnails,
+body.demo-mode .timeline-note { display: none !important; }
+body.demo-mode .camera-card,
+body.demo-mode .ask-card { padding: 14px; }
+body.demo-mode .camera-card .video-wrap { aspect-ratio: 16 / 9; max-height: 58vh; }
+body.demo-mode .output { font-size: clamp(17px, 1.7vw, 24px); line-height: 1.5; min-height: 4.2em; max-height: 26vh; }
+body.demo-mode .scene-lines { font-size: clamp(13px, 1.1vw, 17px); gap: 22px; }
+body.demo-mode .ask-tools { gap: 10px; }
+body.demo-mode .status { font-size: 13px; }
+@media (max-width: 820px) { body.demo-mode .camera-card .video-wrap { aspect-ratio: 3 / 2; max-height: 46vh; } }

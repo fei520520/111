@@ -17,6 +17,8 @@ const HAZARD_RECHECK_MS = 12_000;
 const HAZARD_CHANGE_DELTA = 0.04;
 const HAZARD_FRAMES = 3;
 const HAZARD_SEVERITY_LABEL = { halt: "必须停下", caution: "留意", clear: "安全" };
+/** Shown by the voice self-check so we can tell which client build the phone is actually running. */
+const APP_BUILD = "2026-11-24.1";
 /** Unconditional background save cadence while the camera is on. */
 const LIVE_SYNC_INTERVAL_MS = 5_000;
 /** On-device VIO-lite: small grayscale frames, ~15fps. */
@@ -68,6 +70,25 @@ function emptyRouterStats() {
 }
 
 const state = { token: sessionStorage.getItem("vlm-token"), sessionId: sessionStorage.getItem("vlm-session"), stream: null, frames: [], captureTimer: null, monitorCursorMs: null, captureBusy: false, busy: false, currentRequestMode: null, pendingDeepGoal: null, pendingDeepReason: null, pendingMonitorReason: null, pendingTaskStop: false, activeTask: null, activeWatch: null, hazard: { status: "未开始", lastCheckMs: 0, lastSignature: null, pending: false, dangerLive: false, checks: 0, skipped: 0, timer: null }, lastRunId: null, sceneStatus: "未开始", changeStatus: "未开始", sceneLabel: null, sceneId: null, request: { mode: null, kind: null, status: "idle", text: null, lastAnswer: null, spoken: false, lastStepMs: 0 }, live: { pendingFrames: [], pendingMotionSamples: [], timer: null }, vio: { canvas: null, ctx: null, prevGray: null, prevAlpha: null, prevTickMs: 0, prevAbsHeading: null, features: [], startMs: 0, timer: null, placeTimer: null, lastPlaceMs: 0, lastSceneChangeMs: 0, lastSceneSignature: null }, motion: { samples: [], orientations: [], lastActivityAt: null, lastAbsoluteMs: 0, absoluteHeadingDeg: null, angularState: "unknown", linearState: "unknown", calibration: null, listenerActive: false, motionPermission: "unknown", orientationPermission: "unknown" }, router: { baselineSignature: null, knownViewSignatures: [], stableFrames: 0, lastAnalysisMs: 0, lastTriggerAt: 0, motionSignature: null, frameChangeHistory: [], noveltyHistory: [], stats: emptyRouterStats() } };
+
+/**
+ * Best-effort client log.
+ *
+ * The phone is unobservable while it stays silent, which turns every report into a guess. These
+ * lines go to run/client-log.jsonl on the server, so the reason a line did or did not speak can be
+ * read from the machine instead of inferred from the outside.
+ */
+function clientLog(event, details = {}) {
+  try {
+    if (!state.token) return;
+    void fetch("/api/client-log", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${state.token}` },
+      body: JSON.stringify({ event, details: { build: APP_BUILD, ...details } }),
+      keepalive: true,
+    }).catch(() => { /* never let logging affect speech */ });
+  } catch { /* ignore */ }
+}
 
 async function post(path, payload, authenticated = true, timeoutMs = 25_000) {
   const headers = { "Content-Type": "application/json" };
@@ -1500,7 +1521,7 @@ async function stopCurrentTask() {
 const isAndroidDevice = /Android|HarmonyOS|Huawei|HONOR/i.test(navigator.userAgent || "");
 let voiceAssistantOn = false;
 let outputSpeaking = false;   // true while playing audio, so the VAD ignores our own voice
-const vad = { stream: null, ctx: null, analyser: null, timer: null, buffer: null, speaking: false, silenceSince: 0, startedAt: 0, recorder: null, chunks: [], bargeStreak: 0 };
+const vad = { stream: null, ctx: null, analyser: null, timer: null, buffer: null, speaking: false, silenceSince: 0, startedAt: 0, recorder: null, chunks: [], bargeStreak: 0, echoFloor: null, transcribing: false, queue: [] };
 
 // --- Speech synthesis (voice output) ---
 // Mobile quirks handled: getVoices() loads late; the engine can get stuck "paused";
@@ -1564,7 +1585,11 @@ const SPEECH_NORMAL = 1;   // status messages and replies
 const SPEECH_URGENT = 2;   // the answer to what the user is actively looking for
 
 function speak(text, priority = SPEECH_NORMAL, meta = null) {
-  if (!$("speak-toggle")?.checked || !text) return;
+  if (!$("speak-toggle")?.checked || !text) {
+    clientLog("speak_skip", { reason: text ? "toggle-off" : "no-text", len: text ? text.length : 0 });
+    return;
+  }
+  clientLog("speak_queue", { len: text.length, priority, busy: state.busy, playing: outputSpeaking });
   if (outputSpeaking) {
     if (priority >= SPEECH_NORMAL) {
       // Interrupt ourselves: the new line matters more than finishing the old one.
@@ -1582,9 +1607,30 @@ function speak(text, priority = SPEECH_NORMAL, meta = null) {
 function speakOnce(text) {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = () => { if (settled) return; settled = true; outputSpeaking = false; currentPlayback = null; speechCooldownUntil = Date.now() + 900; arbiterSpeaking = null; resolve(); arbiterDrainSoon(); };
+    let watchdog = 0;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      outputSpeaking = false;
+      currentPlayback = null;
+      speechCooldownUntil = Date.now() + SPEECH_TAIL_MS;
+      arbiterSpeaking = null;
+      resolve();
+      arbiterDrainSoon();
+    };
+    // If the audio never ends (a suspended AudioContext never fires `onended`), the speech chain would
+    // stay blocked and every later line would queue behind a promise that never resolves — the whole
+    // assistant goes mute with no error. The watchdog guarantees the chain always advances.
+    watchdog = setTimeout(finish, 20_000);
     outputSpeaking = true;
-    speechStartedAt = Date.now();
+    clientLog("speak_start", { len: text.length });
+    // NOT "now": on Android the line is fetched from /api/tts first, which can take seconds. Treating
+    // the queue time as playback time made the grace window expire in silence, so the echo floor was
+    // measured as room noise and the assistant then interrupted its own audio right after it began.
+    speechStartedAt = 0;
+    vad.bargeStreak = 0;
+    vad.echoFloor = null;
     if (!isAndroidDevice && typeof speechSynthesis !== "undefined") {
       if (!zhVoice) refreshVoices();
       const voices = speechSynthesis.getVoices?.() || [];
@@ -1595,6 +1641,7 @@ function speakOnce(text) {
         utterance.rate = SPEECH_RATE;
         utterance.pitch = SPEECH_PITCH;
         utterance.volume = 1;
+        utterance.onstart = beginPlayback;
         utterance.onend = finish;
         utterance.onerror = finish;
         try { speechSynthesis.cancel(); } catch { /* ignore */ }
@@ -1617,13 +1664,134 @@ function base64ToBytes(base64) {
   return bytes;
 }
 
+// --- TTS cache: synthesis is the slow part, so start it early and reuse it ---
+const TTS_CACHE_LIMIT = 8;
+const ttsCache = new Map();      // text -> { mimeType, audioBase64 }
+const ttsInflight = new Map();   // text -> Promise (dedupes concurrent callers)
+
+/**
+ * Synthesize (or reuse) one line.
+ *
+ * Time to first sound is dominated by synthesis, so this is callable before the arbitration answer
+ * arrives and from several places at once: concurrent callers share a single request, and a repeated
+ * line (a watch re-check often says the same thing) plays from memory instead of being paid for twice.
+ */
+function requestTts(text) {
+  const cached = ttsCache.get(text);
+  if (cached) return Promise.resolve({ ...cached, cached: true });
+  const pending = ttsInflight.get(text);
+  if (pending) return pending;
+  const promise = post("/api/tts", { text }, true, 30_000).then((result) => {
+    if (!result.audioBase64) throw new Error("服务端没有返回音频");
+    const entry = { mimeType: result.mimeType || "audio/wav", audioBase64: result.audioBase64 };
+    ttsCache.set(text, entry);
+    while (ttsCache.size > TTS_CACHE_LIMIT) {
+      const oldest = ttsCache.keys().next().value;
+      if (oldest === undefined) break;
+      ttsCache.delete(oldest);
+    }
+    return { ...entry, cached: false };
+  }).finally(() => ttsInflight.delete(text));
+  ttsInflight.set(text, promise);
+  return promise;
+}
+
+/** Warm the cache and ignore the outcome: the real speak path reports its own failure. */
+function prefetchTts(text) {
+  if (!text) return;
+  void requestTts(text).catch(() => { /* reported when the line actually plays */ });
+}
+
+/**
+ * Split a reply into speakable chunks.
+ *
+ * Synthesis time grows with the length of the text, and a blind user waits for the first syllable,
+ * not the last. One 90-character clip is several seconds of silence before anything is heard; the
+ * same reply in ~30-character chunks starts speaking in about a second, and the rest is synthesised
+ * while the first chunk plays. Chunks break at punctuation so the prosody still sounds like speech.
+ */
+function splitForSpeech(text, maxChars = 40) {
+  const source = String(text || "").trim();
+  if (!source) return [];
+  const pieces = source.split(/(?<=[。！？!?；;：:，,、\n])/).map((part) => part.trim()).filter(Boolean);
+  const chunks = [];
+  let current = "";
+  for (const piece of pieces.length > 0 ? pieces : [source]) {
+    if (current && current.length + piece.length > maxChars) { chunks.push(current); current = piece; }
+    else current += piece;
+  }
+  if (current) chunks.push(current);
+  // A run-on clause still has to be cut, or the first sound waits for the whole thing.
+  const bounded = [];
+  for (const chunk of chunks) {
+    if (chunk.length <= maxChars) { bounded.push(chunk); continue; }
+    for (let i = 0; i < chunk.length; i += maxChars) bounded.push(chunk.slice(i, i + maxChars));
+  }
+  return bounded.filter(Boolean);
+}
+
+/** Start synthesising every chunk at once, so playback never waits on the next one. */
+function prefetchSpeech(text) {
+  for (const chunk of splitForSpeech(text)) prefetchTts(chunk);
+}
+
+/**
+ * Play a reply chunk by chunk, each scheduled right after the previous one ends.
+ *
+ * Every chunk is requested at once; the first is decoded and started as soon as it arrives, so the
+ * user hears the opening about a second in instead of after the whole passage is synthesised. Chunks
+ * are placed on the AudioContext clock, so they join without a gap unless a later one is not ready.
+ */
+async function speakChunks(chunks, finish) {
+  const requests = chunks.map((chunk) => requestTts(chunk));
+  const sources = [];
+  let cursor = 0;
+  let started = false;
+  try {
+    for (const [index, request] of requests.entries()) {
+      const result = await request;
+      const bytes = base64ToBytes(result.audioBase64);
+      const buffer = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+      if (!started) {
+        cursor = audioCtx.currentTime + 0.04;
+        started = true;
+        beginPlayback();
+        clientLog("tts_chunked", { chunks: chunks.length, firstChars: chunks[0]?.length ?? 0 });
+      }
+      const source = audioCtx.createBufferSource();
+      source.buffer = buffer;
+      source.playbackRate.value = SPEECH_RATE;   // faster and brighter at the same time
+      source.connect(audioCtx.destination);
+      const startAt = Math.max(cursor, audioCtx.currentTime + 0.01);
+      source.start(startAt);
+      source.onended = index === requests.length - 1 ? finish : null;
+      sources.push(source);
+      cursor = startAt + buffer.duration / SPEECH_RATE;
+      currentPlayback = { stop: () => { for (const item of sources) { try { item.stop(); } catch { /* already stopped */ } } } };
+    }
+  } catch (error) {
+    clientLog("tts_error", { reason: error.message, chunked: true });
+    finish();
+  }
+}
+
 /** Server-side TTS (qwen3-tts) played through the unlocked AudioContext; calls finish() when done. */
 async function speakServer(text, finish) {
+  const requestedAt = Date.now();
   try {
-    const result = await post("/api/tts", { text }, true, 30_000);
-    if (!result.audioBase64) { finish(); return; }
+    // A suspended AudioContext plays nothing and never fires `ended`, which would block the whole
+    // speech chain. Try to resume it, and if it still is not running use the element path instead of
+    // silently swallowing the line.
+    if (audioCtx && audioCtx.state === "suspended") { try { await audioCtx.resume(); } catch { /* fall through */ } }
+    if (audioCtx && audioCtx.state === "running") {
+      // Chunked playback only pays off when there is more than one chunk to pipeline.
+      const chunks = splitForSpeech(text);
+      if (chunks.length > 1) { await speakChunks(chunks, finish); return; }
+    }
+    const result = await requestTts(text);
     const bytes = base64ToBytes(result.audioBase64);
-    if (audioCtx) {
+    clientLog("tts_ok", { ms: Date.now() - requestedAt, bytes: bytes.length, ctx: audioCtx ? audioCtx.state : "none", cached: result.cached });
+    if (audioCtx && audioCtx.state === "running") {
       const buffer = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
       const source = audioCtx.createBufferSource();
       source.buffer = buffer;
@@ -1631,6 +1799,7 @@ async function speakServer(text, finish) {
       source.connect(audioCtx.destination);
       source.onended = finish;
       currentPlayback = { stop: () => { try { source.stop(); } catch { /* already stopped */ } } };
+      beginPlayback();
       source.start();
       return;
     }
@@ -1643,8 +1812,66 @@ async function speakServer(text, finish) {
     audio.onended = finish;
     audio.onerror = finish;
     currentPlayback = { stop: () => { try { audio.pause(); } catch { /* ignore */ } } };
+    beginPlayback();
     await audio.play().catch(() => finish());
-  } catch { finish(); }
+  } catch (error) {
+    // Silence with no explanation is the worst failure mode here: the user cannot tell a broken
+    // speaker from a broken server, so the reason is printed where they can read it.
+    setStatus($("voice-status"), `播报失败：${error.message}`, true);
+    clientLog("tts_error", { reason: error.message, ms: Date.now() - requestedAt });
+    finish();
+  }
+}
+
+/**
+ * Marks the moment audio is actually audible.
+ *
+ * Barge-in and the echo floor are measured from here, not from when the line was queued: fetching the
+ * audio can take seconds, and measuring the silence in between made the assistant interrupt its own
+ * playback the instant it began.
+ */
+function beginPlayback() {
+  speechStartedAt = Date.now();
+  vad.bargeStreak = 0;
+  vad.echoFloor = null;
+}
+
+/**
+ * One tap, everything we would otherwise have to guess at.
+ *
+ * "Still silent" is unfalsifiable from a distance: a lapsed passcode, a suspended AudioContext, a
+ * blocked autoplay policy and a broken TTS route all look identical from here. This prints which one
+ * it is, on the phone, as text the user can read back.
+ */
+async function runVoiceCheck() {
+  const lines = [`构建 ${APP_BUILD}`];
+  const el = $("voice-check");
+  const say = (line) => {
+    lines.push(line);
+    if (el) { el.hidden = false; el.textContent = lines.join("\n"); }
+  };
+  say(`语音播报开关：${$("speak-toggle")?.checked ? "已勾选" : "未勾选（不勾就没有任何播报）"}`);
+  say(`设备判定：${isAndroidDevice ? "Android，走服务端 TTS" : "非 Android，走本地引擎"}`);
+  say(`本地语音引擎：${typeof speechSynthesis === "undefined" ? "无" : `有，音色 ${speechSynthesis.getVoices?.().length ?? 0} 个`}`);
+  say(`AudioContext：${audioCtx ? audioCtx.state : "未创建"}`);
+  unlockAudio();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  say(`解锁后 AudioContext：${audioCtx ? audioCtx.state : "仍未创建"}`);
+  const started = Date.now();
+  try {
+    const result = await post("/api/tts", { text: "自检" }, true, 30_000);
+    const bytes = result.audioBase64 ? Math.round(result.audioBase64.length * 3 / 4) : 0;
+    say(`/api/tts：${Date.now() - started}ms · ${bytes} 字节 · ${result.mimeType || "-"}`);
+  } catch (error) {
+    say(`/api/tts 失败：${error.message}`);
+    return;
+  }
+  const before = outputSpeaking;
+  speak("自检，一，二，三");
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  say(`播报前 outputSpeaking=${before} · 播报后=${outputSpeaking}`);
+  say(`音频起点：${speechStartedAt ? "已标记" : "未标记（说明根本没开始播）"}`);
+  if (before === false && outputSpeaking === false) say("结论：speak 没能启动播放，看上一行的 /api/tts 与 AudioContext");
 }
 
 /** Shows the key speech capabilities on the page so a phone-only user can see what's missing. */
@@ -1657,7 +1884,7 @@ function reportVoiceDiagnostics() {
     voiceAssistantOn ? "语音助手：开" : "语音助手：关",
   ];
   const el = $("voice-status");
-  if (el) el.textContent = `语音诊断：${parts.join(" · ")}`;
+  if (el) el.textContent = `语音诊断：${parts.join(" · ")} · 构建 ${APP_BUILD}`;
 }
 
 function setupVoice() {
@@ -1673,15 +1900,24 @@ function setupVoice() {
 
 // --- Hands-free input: energy-based voice activity detection (VAD) ---
 const VAD_THRESHOLD = 0.045;   // RMS above this counts as speech
-const VAD_SILENCE_MS = 1400;   // this much silence ends an utterance
+const VAD_SILENCE_MS = 1000;   // this much silence ends an utterance (1.4s felt like dead air)
 const VAD_MAX_MS = 15000;      // hard cap on a single utterance
+const VAD_QUEUE_STALE_MS = 15_000;   // queued speech older than this belongs to a view the user left
 
 // --- Barge-in thresholds ---
 // Our own speech reaches the microphone too, so interrupting uses a *higher* bar than normal
 // speech detection and requires it to be sustained, rather than firing on a single loud tick.
-const BARGE_IN_THRESHOLD = 0.10;   // > VAD_THRESHOLD: our own TTS leaking into the mic stays below this
-const BARGE_IN_STREAK = 4;         // consecutive loud ticks (4 x 90ms ~ 360ms) before we yield
-const BARGE_IN_GRACE_MS = 350;     // ignore the very start of our own playback
+const BARGE_IN_THRESHOLD = 0.10;   // floor; the real bar adapts to this phone's own echo below
+const BARGE_IN_STREAK = 3;         // consecutive loud ticks (3 x 90ms ~ 270ms) before we yield
+const BARGE_IN_GRACE_MS = 320;     // ignore the very start of our own playback
+// Our own voice leaking into the mic differs hugely between phones: a fixed threshold means a loud
+// Honor speaker interrupts itself and a quiet one never yields. So the first moments of every line
+// measure the echo floor, and the user has to be clearly louder than that to take the floor back.
+const BARGE_ECHO_MARGIN = 1.6;
+// Ceiling on the adaptive bar: if the user speaks in the same instant our line starts, the measured
+// floor is inflated by their voice, and without a cap they could never take the floor back.
+const BARGE_IN_CEILING = 0.30;
+const SPEECH_TAIL_MS = 450;        // pause after our own audio before the mic is trusted again
 
 /** Stops whatever is being said right now (local engine and server audio alike). */
 function stopSpeaking() {
@@ -1694,12 +1930,20 @@ function stopSpeaking() {
 /** The user is talking over us: drop the queue and take their turn immediately. */
 function interruptSpeech() {
   vad.bargeStreak = 0;
+  vad.echoFloor = null;
   outputSpeaking = false;
   speechCooldownUntil = 0;
   stopSpeaking();
   speechChain = Promise.resolve();   // discard lines that had not started yet
   setStatus($("voice-status"), "已听到你说话，正在听…");
-  if (!vad.speaking) { vad.speaking = true; vad.startedAt = Date.now(); startSegment(); }
+  if (!vad.speaking) {
+    // The utterance is already half-spoken, so start from "the user is talking" instead of waiting
+    // for the energy detector to open a segment: the first ~270ms are lost either way.
+    vad.speaking = true;
+    vad.startedAt = Date.now();
+    vad.silenceSince = 0;
+    startSegment();
+  }
 }
 
 // --- Response arbitration: the server decides *who* may speak; this side only plays it ---
@@ -1744,6 +1988,10 @@ async function arbitrate(kind, text, options = {}) {
     ...(options.evidence ? { evidence: options.evidence } : {}),
     ...(options.confidence === undefined || options.confidence === null ? {} : { confidence: options.confidence }),
   };
+  clientLog("arbiter_call", { kind, len: text.length });
+  // Synthesis and arbitration are independent. Starting them together removes one whole round trip
+  // from time-to-first-sound, which is exactly the gap the user sees between the text and the voice.
+  prefetchSpeech(text);
   try {
     const decision = await post("/api/arbiter", {
       candidate,
@@ -1752,10 +2000,12 @@ async function arbitrate(kind, text, options = {}) {
       recent: arbiterRecent,
       nowMs: Date.now(),
     }, true, 8000);
+    clientLog("arbiter_decision", { kind, action: decision?.action, reason: decision?.reason });
     applyArbiterDecision(decision, candidate);
     return decision;
-  } catch {
+  } catch (error) {
     // Arbitration is a refinement, not a safety net: if it is unreachable we keep the old behaviour.
+    clientLog("arbiter_error", { message: error.message });
     speak(text, ARBITER_SPEECH_PRIORITY[kind] ?? SPEECH_NORMAL);
     return null;
   }
@@ -1764,7 +2014,10 @@ async function arbitrate(kind, text, options = {}) {
 function applyArbiterDecision(decision, candidate) {
   if (!decision || typeof decision.action !== "string") return;
   if (Array.isArray(decision.pending)) arbiterPending = decision.pending;
-  if (decision.action === "drop" || decision.action === "queue") return;   // discarded or held back by the server
+  if (decision.action === "drop" || decision.action === "queue") {
+    clientLog("arbiter_held", { kind: candidate.kind, action: decision.action });
+    return;   // discarded or held back by the server
+  }
   speak(candidate.text, ARBITER_SPEECH_PRIORITY[candidate.kind] ?? SPEECH_NORMAL, candidate);
 }
 
@@ -1816,8 +2069,8 @@ async function startVoiceAssistant() {
   const mic = $("mic-button");
   mic.disabled = false;
   mic.textContent = "🛑 暂停";
-  setStatus($("voice-status"), "语音助手已开启：直接说话，说完稍等即可。");
-  speak("语音助手已开启，请直接说您的问题");
+  setStatus($("voice-status"), "语音助手已开启：一直听着，直接说话；你一开口就会打断播报。");
+  speak("我在听，你可以直接说话，也可以随时打断我。");
 }
 
 function stopVoiceAssistant() {
@@ -1826,6 +2079,7 @@ function stopVoiceAssistant() {
   try { if (vad.recorder && vad.recorder.state !== "inactive") vad.recorder.stop(); } catch { /* ignore */ }
   try { vad.stream?.getTracks().forEach((track) => track.stop()); } catch { /* ignore */ }
   vad.stream = null; vad.analyser = null; vad.speaking = false;
+  vad.chunks = []; vad.recorder = null; vad.queue = []; vad.transcribing = false; vad.echoFloor = null;
   $("mic-button").textContent = "🎤 语音助手";
   setStatus($("voice-status"), "语音助手已暂停。");
 }
@@ -1839,17 +2093,38 @@ function vadVolume() {
 }
 
 function vadTick() {
-  if (!voiceAssistantOn || state.busy) return;
+  // The microphone stays live for the whole session. It must NOT be gated on `state.busy`: a
+  // request in flight used to freeze the detector, so a barge-in that opened a segment during the
+  // request never got closed and the user's turn was silently dropped. Submission waits instead
+  // (submitRequest has its own "wait until idle"), so talking while busy is now heard and queued.
+  if (!voiceAssistantOn) return;
   const volume = vadVolume();
   const now = Date.now();
 
   // While we are speaking we KEEP listening. A loud, sustained signal means the user is talking
   // over us, so we stop immediately and give them the floor instead of making them wait.
   if (outputSpeaking) {
-    if (now - speechStartedAt > BARGE_IN_GRACE_MS && volume > BARGE_IN_THRESHOLD) {
-      vad.bargeStreak = (vad.bargeStreak || 0) + 1;
+    // The line may still be in flight to /api/tts; there is no audio to talk over yet, and measuring
+    // this silence as "our echo" is exactly what silenced the assistant before.
+    if (!speechStartedAt) return;
+    if (now - speechStartedAt <= BARGE_IN_GRACE_MS) {
+      // Seed the echo floor from our own audio only; the user is unlikely to be talking yet.
+      vad.echoFloor = vad.echoFloor === null ? volume : Math.max(vad.echoFloor, volume);
+      vad.bargeStreak = 0;
+      return;
+    }
+    // One deliberate exception to "the user always wins": cutting off a danger warning halfway
+    // ("停下，前面有台…") is itself a way to get hurt, and a warning is capped at 15 characters.
+    // Everything else yields on the spot.
+    if (arbiterSpeaking?.kind === "safety") { vad.bargeStreak = 0; return; }
+    const threshold = Math.min(BARGE_IN_CEILING, Math.max(BARGE_IN_THRESHOLD, (vad.echoFloor ?? 0) * BARGE_ECHO_MARGIN));
+    if (volume > threshold) {
+      vad.bargeStreak++;
       if (vad.bargeStreak >= BARGE_IN_STREAK) interruptSpeech();
     } else {
+      // Track the echo/ambient floor, but only from values below the bar, so the user's own voice
+      // can never raise the bar against them.
+      vad.echoFloor = vad.echoFloor === null ? volume : vad.echoFloor * 0.9 + volume * 0.1;
       vad.bargeStreak = 0;
     }
     return;
@@ -1866,34 +2141,70 @@ function vadTick() {
 }
 
 function startSegment() {
+  if (typeof MediaRecorder === "undefined" || !vad.stream) { vad.speaking = false; return; }
+  if (vad.recorder && vad.recorder.state !== "inactive") return;   // already recording this turn
   vad.chunks = [];
-  const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus"
-    : MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
-  vad.recorder = mimeType ? new MediaRecorder(vad.stream, { mimeType }) : new MediaRecorder(vad.stream);
-  vad.recorder.ondataavailable = (event) => { if (event.data && event.data.size) vad.chunks.push(event.data); };
-  vad.recorder.onstop = () => { void handleSegment(); };
-  vad.recorder.start();
+  try {
+    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus"
+      : MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+    vad.recorder = mimeType ? new MediaRecorder(vad.stream, { mimeType }) : new MediaRecorder(vad.stream);
+    vad.recorder.ondataavailable = (event) => { if (event.data && event.data.size) vad.chunks.push(event.data); };
+    vad.recorder.onstop = () => { vad.recorder = null; void handleSegment(); };
+    vad.recorder.onerror = () => { vad.recorder = null; vad.speaking = false; };
+    vad.recorder.start();
+  } catch {
+    // A recorder that failed to start must not wedge the loop. Previously `speaking` stayed true
+    // forever, so the assistant recorded exactly one utterance per session and then went mute.
+    vad.recorder = null;
+    vad.speaking = false;
+  }
 }
 
 function stopSegment() {
-  try { if (vad.recorder && vad.recorder.state !== "inactive") vad.recorder.stop(); } catch { /* ignore */ }
+  const recorder = vad.recorder;
+  if (!recorder) return;
+  try { if (recorder.state !== "inactive") recorder.stop(); } catch { /* ignore */ }
 }
 
-/** Transcribe one captured utterance on the server and submit it as a question. */
+/**
+ * Queue the finished utterance and transcribe it in order.
+ *
+ * Transcription takes seconds, and the microphone keeps recording while it runs — that is what makes
+ * a continuous conversation possible. Only the *submission* is serialised, so the second question
+ * cannot overtake the first and no utterance is dropped because another one was in flight.
+ */
 async function handleSegment() {
   if (!vad.chunks.length) return;
-  const blob = new Blob(vad.chunks, { type: vad.chunks[0].type || "audio/webm" });
+  const chunks = vad.chunks;
+  vad.chunks = [];
+  vad.queue.push({ blob: new Blob(chunks, { type: chunks[0]?.type || "audio/webm" }), atMs: Date.now() });
+  await drainSegments();
+}
+
+/** Transcribe queued utterances one at a time, turning each into a turn of the conversation. */
+async function drainSegments() {
+  if (vad.transcribing) return;
+  vad.transcribing = true;
   try {
-    const audioBase64 = await blobToWavBase64(blob);
-    const result = await post("/api/asr", { audioBase64, mimeType: "audio/wav" }, true, 40_000);
-    const text = (result.text || "").trim();
-    if (!text || text.length < 2) return;   // ignore noise / short blips
-    $("goal").value = text;
-    updateActionState();
-    setStatus($("voice-status"), `收到：${text}`);
-    confirmTone();
-    void submitRequest("ask");
-  } catch { /* ignore a single bad segment and keep listening */ }
+    while (vad.queue.length > 0) {
+      const item = vad.queue.shift();
+      if (!item) continue;
+      // Answering a question the user asked half a minute ago, about a view they have already left,
+      // is worse than staying quiet: stale speech is dropped instead of resurrected.
+      if (Date.now() - item.atMs > VAD_QUEUE_STALE_MS) { setStatus($("voice-status"), "上一句已经过时，跳过。"); continue; }
+      try {
+        const audioBase64 = await blobToWavBase64(item.blob);
+        const result = await post("/api/asr", { audioBase64, mimeType: "audio/wav" }, true, 40_000);
+        const text = (result.text || "").trim();
+        if (!text || text.length < 2) continue;   // noise / short blips are not turns
+        $("goal").value = text;
+        updateActionState();
+        setStatus($("voice-status"), `收到：${text}`);
+        confirmTone();
+        await submitRequest("ask");
+      } catch { /* one bad segment must not end the conversation */ }
+    }
+  } finally { vad.transcribing = false; }
 }
 
 /** A short, quiet tone so the user knows their speech was captured (without echoing it back). */
@@ -2043,6 +2354,16 @@ async function stepRequest() {
   finally { state.busy = false; updateActionState(); }
 }
 
+/**
+ * The last answer the phone already handled.
+ *
+ * This has to live on the client. The server's request state carries `lastAnswer`, and it is set to
+ * the answer it just produced — so `state.request = {...result.request}` overwrote the comparison
+ * baseline with the new answer, `isSameAnswer(x, x)` was always true, and every reply was written off
+ * as a repeat and never spoken. The greeting still played, which made it look like TTS was broken.
+ */
+let lastShownAnswer = null;
+
 /** Character 2-gram overlap: the model words the same scene differently each call, so exact
  *  equality would never fire and the user would be read the same thing over and over. */
 function isSameAnswer(a, b) {
@@ -2059,11 +2380,12 @@ function isSameAnswer(a, b) {
 
 function showRequestResult(result) {
   const kindLabel = { question: "回答", goal: "建议", watch: "关注" }[result.kind] || "回答";
-  const previous = state.request.lastAnswer;
+  const previous = lastShownAnswer;
   const repeated = isSameAnswer(previous, result.answer);
-  state.request.lastAnswer = result.answer;
+  lastShownAnswer = result.answer;
   const frameHint = hasFrameRelativeDirection(result.answer) ? "（模型用了画面方位；实际方位以你身体为准）" : "";
   if ($("output")) $("output").textContent = `${kindLabel}：${result.answer}${frameHint}`;
+  clientLog("answer", { shouldSpeak: result.shouldSpeak, repeated, len: result.answer.length, prevLen: previous ? previous.length : 0, busy: state.busy });
   if (result.shouldSpeak && !repeated) {
     setStatus($("app-status"), `◉ ${kindLabel}：${result.answer}${frameHint}`);
     // Routed through the arbiter: a hazard warning may outrank this answer, and the server records
@@ -2098,6 +2420,8 @@ $("tts-test-button")?.addEventListener("click", () => {
   setStatus($("voice-status"), "测试播报：正在合成…");
   speak("你好，语音播报测试成功，现在可以正常播报了。");
 });
+
+$("voice-check-button")?.addEventListener("click", () => { void runVoiceCheck(); });
 
 // --- Safety watch toggle ---
 // The real detector is the ⚠ 危险检测 switch: while it is on, a short look at the scene is sent to
@@ -2152,6 +2476,26 @@ $("auto-observe-button").addEventListener("click", () => {
   updateAutoAnalyze();
 });
 $("save-feedback-button").addEventListener("click", () => void saveFeedback());
+
+// --- Presentation mode ---
+// On a projector the operator only needs the live picture, the latest spoken line and the
+// three status lines. Settings, diagnostics and the feedback form stay in the DOM but out of
+// the way, so a rehearsal and a real trial use the same page without reconfiguring anything.
+function setDemoMode(on) {
+  document.body.classList.toggle("demo-mode", on);
+  const button = $("demo-toggle-button");
+  if (button) button.textContent = on ? "退出演示" : "演示模式";
+  try {
+    const url = new URL(window.location.href);
+    if (on) url.searchParams.set("demo", "1");
+    else url.searchParams.delete("demo");
+    history.replaceState(null, "", url);
+  } catch { /* history is optional */ }
+  clientLog("demo_mode", { on });
+}
+
+$("demo-toggle-button")?.addEventListener("click", () => setDemoMode(!document.body.classList.contains("demo-mode")));
+setDemoMode(new URLSearchParams(window.location.search).get("demo") === "1");
 
 if (state.token && state.sessionId) {
   showApp();

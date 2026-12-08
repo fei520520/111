@@ -32,10 +32,17 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-lan-tls.ps1
 
 ```powershell
 $env:VLM_TRIAL_PASSCODE = "zpf"      # 至少 3 位的临时口令
-npm.cmd run trial:web
+npm.cmd run demo                     # 等同 trial:web
 ```
 
-终端会打印网页地址 `https://<LAN-IP>:8765/vlm` 与 CA 安装页 `http://<LAN-IP>:8767/`。
+先选网络路径，再启动：
+
+| 场景 | 命令 | 手机侧代价 |
+|---|---|---|
+| 手机能直连电脑、可装证书 | `npm.cmd run demo` | 装一次本地 CA（见 1.4），换 IP 后要重装 |
+| 校园网隔离 / 不想折腾证书 | `npm.cmd run demo:tunnel` | 不用装证书；走 cloudflared 临时隧道，URL 每次变化 |
+
+`demo` 会打印网页地址 `https://<LAN-IP>:8765/vlm` 与 CA 安装页 `http://<LAN-IP>:8767/`；`demo:tunnel` 会自动下载 cloudflared、打印公网地址并在 `run/mobile-trial-qr.png` 生成二维码。
 
 ### 1.4 手机安装并信任 CA
 
@@ -50,12 +57,16 @@ npm.cmd run trial:web
 
 页面三条线：**场景**（当前地点 / 新场景 / 回到已知场景）、**场景变化**（同一地点内的非位移变化）、**用户要求**（提问 / 目标 / 关注条件）。语音输入与语音播报均已接入。
 
+需要投影或答辩时点右上角「演示模式」（或直接打开 `/vlm?demo=1`）：隐藏设置、诊断、反馈表与相机控制，只留实时画面、最新一句播报和三条状态线。退出演示后所有控件原样回来，不需要重新配置。
+
 ### 1.6 其他入口
 
 | 入口 | 用途 |
 |---|---|
 | `/vlm` | 主试用页 |
+| `/replay` | 会话回放：时间轴 + 连续帧 + 播放，只读 |
 | `/vio` | VIO 探针，采集灰度帧 + IMU |
+| `/sim` | 调度模拟器：把候选语句流动画成声道占用、抢占、排队与过期 |
 | `/report` | 离线运动轨迹报告列表 |
 | `npm.cmd run vio:plot` / `motion:plot` | 生成轨迹报告 |
 
@@ -120,6 +131,12 @@ npm.cmd run trial:web
 | POST | `/api/vio/burst` | 保存一段 VIO 录制 |
 | POST | `/api/client-log` | 客户端语音链路诊断日志 |
 | GET | `/report/*` | 离线轨迹报告 |
+| GET | `/api/sessions` | 已录会话列表（需口令） |
+| GET | `/api/sessions/<id>/events` | 某会话的事件与帧索引（需口令） |
+| GET | `/api/sessions/<id>/frame/<name>` | 某会话的一帧 JPEG（需口令，只认 `frame-<ms>.jpg`） |
+| GET | `/api/sim/scenarios` | 模拟器场景、策略与常量（需口令） |
+| POST | `/api/sim/arbiter` | 用真实仲裁代码跑一个场景，返回可动画的时间轴（需口令、零模型费用） |
+| POST | `/api/sim/matrix` | 场景 × 策略 × 起播延迟的网格指标，供图表与 CSV 用（需口令、零模型费用） |
 
 旧的 `/api/observe`、`/api/task`、`/api/watch` 仍在代码中，前端已不使用。
 
@@ -140,8 +157,8 @@ scene-memory/         地点代表帧
 ### 2.7 项目结构
 
 - `src/`：TypeScript 服务与 Agent（`agent/hazard-*.ts`、`agent/response-arbiter.ts`、`agent/scene-agent.ts`、`agent/request-agent.ts`、`agent/place-memory.ts` 等）
-- `src/sim/`：离线评测入口（`arbiter-compare.ts`、`arbiter-sweep.ts`、`hazard-replay.ts`）
-- `web/`：手机网页（`app.js`、`index.html`、`vio.html`、`vio-flow.js`、`motion-fusion.js`）
+- `src/sim/`：离线评测入口（`arbiter-compare.ts`、`arbiter-sweep.ts`、`hazard-replay.ts`、`arbiter-timeline.ts`）
+- `web/`：手机网页（`app.js`、`index.html`、`replay.html`/`replay.js`、`sim.html`/`sim.js`、`vio.html`、`vio-flow.js`、`motion-fusion.js`）
 - `scripts/`：Python 工具（图片匹配、变化检测）与 `setup-lan-tls.ps1`
 - `docs/`：文档索引见 [docs/README.md](docs/README.md)
 - `run/`、`datasets/`：本地实验记录与数据（已 git 忽略）
@@ -162,12 +179,49 @@ scene-memory/         地点代表帧
 ## 3. 评测工具（本线自有的口径）
 
 ```powershell
+npm.cmd run check                # 零模型费用门禁：typecheck + 危险/场景/回放/模拟测试 + 文档链接
 npm.cmd run test:hazard          # 危险线与仲裁 37 项
 npm.cmd run test:place           # 场景记忆 基础行为
+npm.cmd run test:replay          # 回放索引：路径越界、坏行计数、最近帧
+npm.cmd run test:sim             # 时间轴与指标逐条比对、抢占/过期/队列满等行为
+npm.cmd run test:docs            # README/TODO/docs 内相对链接可达
 npm.cmd run sim:arbiter -- --scenario hazard-mid-answer   # 构造场景：长回答播到一半时检出危险
 npm.cmd run sim:arbiter -- --session latest               # 回放真实会话的仲裁候选
 npm.cmd run sim:arbiter:sweep                             # 工作量扫描：27 格 × 24 种子 × 3 策略
 ```
+
+`check` 全部在本地完成、不调用模型，所以改完代码先跑它再上手机。网页版 `/replay` 与 `sim:arbiter` 读的是同一份 `run/experiments`，前者给人看，后者给数看。
+
+### 3.1 调度模拟器 `/sim`
+
+九个构造场景（长回答中途来危险、两条危险相隔 1 秒、持续台阶、两秒五条危险、排队过期、追问被冷却吃掉、队列满、澄清抢占、危险播报中再来危险），可以任意挑两种策略并排跑。画面给出声道占用条、每条候选的等待/播报/过期区间、逐事件决策记录，时间轴可拖动、可 0.5×–4× 播放。
+
+两点约束写进代码而不是靠自觉：
+
+1. **决策来自服务端**：`POST /api/sim/arbiter` 调用的是 `response-arbiter.ts` 本体，前端只负责画，不复制规则。
+2. **时间轴不许比指标好看**：`src/sim/arbiter-timeline.ts` 为了取出中间时刻重走了一遍循环，因此 `test:sim` 对 9 场景 × 3 策略逐条断言它与 `simulatePolicy` 的最终结果、可听时刻、`safetyLost`、`safetyLate` 完全一致；不一致就红。另外还断言声道区间不重叠、被打断的片段不会响到本应结束之后。
+3. **丢弃原因必须能分开数**：`cooldown-or-duplicate` 一个字符串同时代表了「同一句刚说过」和「这一类说得太快」，两者对安全的意义完全不同。仲裁决策新增 `reasonDetail`（`kind-cooldown` / `duplicate-text` / `latch-reminder-interval`），写入 `events.jsonl`；旧记录没有该字段，读取时要容错。
+4. **播出了不等于送达**：安全行按「检出→可听」是否落在 `safetyDeadlineMs`（默认 2000ms，页面可调 500–6000ms）内拆成 `safetyInTime` / `safetyLate`，`safetyUndelivered = safetyLostStrict + safetyLate`。三桶必须等于到达数，否则 `simulatePolicy` 抛错——口径不成立时宁可不输出表格。
+
+### 3.2 已经跑出来的数据
+
+```powershell
+npm run sim:matrix -- --delays 0,800,1600 --csv run/sim-matrix.csv
+npm run sim:matrix -- --delays 0,800,1600 --rate 1.3 --csv run/sim-matrix-slow.csv
+```
+
+| 策略 | 安全丢失（9 场景 × 3 延迟） | 打断 | 最坏安全延迟 |
+|---|---|---|---|
+| safety-first | 6 | 6 | 4740ms |
+| fifo | 20 | 0 | 5200ms |
+| safety-first（语速 ×1.3） | 8 | 6 | 5292ms |
+| fifo（语速 ×1.3） | 23 | 0 | 5520ms |
+
+三条可以直接讲的结论（全部来自构造场景，不是用户研究）：
+
+1. **丢失集中在危险洪峰，且随起播延迟单调变差**：`hazard-flood` 在 0 / 800 / 1600ms 延迟下分别丢 1 / 2 / 3 条（共 5 条）。TTS 起播延迟不是体验参数，是安全参数。
+2. **FIFO 的丢失集中在持续危险**：`latch-reminder` 同样三档延迟分别丢 2 / 4 / 5 条（共 8 条），因为它没有提醒间隔，重复的危险只会排队然后过期。
+3. **「不丢失」掩盖了延迟**：`hazard-while-safety` 在 1600ms 延迟下，第二条危险在检出后 4740ms 才出声，已经超过安全候选 4000ms 的 TTL——按 1.3 m/s 步速约 6 米。`safetyLost = 0` 的格子不等于安全；这类情况现在单独计入 `safetyLate`（送达上限默认 2 秒），矩阵与 CSV 都不再把它算作成功。
 
 评测遵循两条纪律：
 

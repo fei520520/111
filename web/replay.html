@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>先声 · 会话回放</title>
+  <link rel="stylesheet" href="/replay.css">
+</head>
+<body>
+  <main class="replay-shell">
+    <header class="replay-header">
+      <div>
+        <h1>会话回放</h1>
+        <p class="muted">只读：读取 <code>run/experiments</code> 里已录下的帧与事件，不写入任何记录。</p>
+      </div>
+      <nav class="replay-nav">
+        <a href="/vlm?demo=1">演示台</a>
+        <a href="/sim">调度模拟器</a>
+        <a href="/report">轨迹报告</a>
+      </nav>
+    </header>
+
+    <section id="replay-login" class="panel">
+      <label for="passcode">体验口令</label>
+      <div class="row">
+        <input id="passcode" type="password" autocomplete="current-password" placeholder="输入体验口令">
+        <button id="login-button">进入</button>
+      </div>
+      <p id="login-status" class="status" aria-live="polite"></p>
+      <p class="muted">回放页沿用试用口令；与 /vlm 共用同一份会话令牌。</p>
+    </section>
+
+    <section id="replay-app" class="replay-layout" hidden>
+      <aside class="session-pane">
+        <div class="pane-head">
+          <h2>会话</h2>
+          <button id="refresh-button" class="ghost" type="button">刷新</button>
+        </div>
+        <ul id="session-list" class="session-list"></ul>
+        <p id="session-list-status" class="status" aria-live="polite"></p>
+      </aside>
+
+      <section class="viewer-pane">
+        <div id="viewer-empty" class="empty">先从左侧选择一个会话。</div>
+        <div id="viewer" hidden>
+          <div class="viewer-head">
+            <div class="viewer-title">
+              <h2 id="session-title"></h2>
+              <p id="session-meta" class="muted"></p>
+            </div>
+            <div class="playback">
+              <button id="play-button" class="ghost" type="button" disabled>▶ 播放</button>
+              <input id="scrubber" type="range" min="0" max="0" value="0" step="1" aria-label="帧进度">
+              <span id="frame-clock" class="clock">--</span>
+            </div>
+          </div>
+
+          <div class="frame-stage">
+            <img id="frame-image" alt="回放帧" hidden>
+            <div id="frame-placeholder" class="empty">该会话没有连续帧（只有事件）。</div>
+          </div>
+
+          <div class="viewer-foot">
+            <span id="frame-counter" class="muted">0 / 0</span>
+            <span id="viewer-warnings" class="status" aria-live="polite"></span>
+          </div>
+
+          <h3 class="timeline-title">事件时间轴 <small>点击任意事件跳到最近一帧</small></h3>
+          <ol id="timeline" class="timeline"></ol>
+        </div>
+      </section>
+    </section>
+  </main>
+  <script src="/replay.js" defer></script>
+</body>
+</html>
