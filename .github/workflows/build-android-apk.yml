@@ -13,6 +13,8 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -71,3 +73,14 @@ jobs:
         with:
           name: warnfirst-android-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish direct-download APK to GitHub Releases
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk warnfirst-android.apk
+
+      - name: Create or Update Latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-apk
+          name: 先声 Warnfirst Android 独立版
+          files: warnfirst-android.apk
+          make_latest: true
