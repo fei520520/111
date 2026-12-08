@@ -24,7 +24,7 @@ const POLICIES = {
 const defaultConfig = {
 	baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
 	apiKey: "",
-	model: "qwen-vl-plus",
+	model: "qwen3-vl-plus",
 	intervalSec: 4,
 	policyId: "safety-first",
 };
@@ -104,6 +104,20 @@ function spokenText(utterance) {
 	return policy.formatSpokenText ? policy.formatSpokenText(utterance) : utterance.text;
 }
 
+function nativeTtsPlugin() {
+	return window.Capacitor?.Plugins?.TextToSpeech || null;
+}
+
+function stopNativeOrWebTts() {
+	const tts = nativeTtsPlugin();
+	if (tts) {
+		try { void tts.stop(); } catch { /* ignore */ }
+	}
+	if (typeof window.speechSynthesis !== "undefined") {
+		try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
+	}
+}
+
 function speakUtterance(utterance) {
 	const text = spokenText(utterance);
 	const nowMs = Date.now();
@@ -129,7 +143,29 @@ function speakUtterance(utterance) {
 		}
 	};
 
-	if (muted || typeof window.speechSynthesis === "undefined") {
+	if (muted) {
+		const fakeMs = Math.max(900, 400 + text.length * 140);
+		setTimeout(finish, fakeMs);
+		return;
+	}
+
+	const tts = nativeTtsPlugin();
+	if (tts) {
+		stopNativeOrWebTts();
+		tts.speak({
+			text,
+			lang: "zh-CN",
+			rate: utterance.kind === "safety" ? 1.15 : 1.0,
+			pitch: 1.0,
+			volume: 1.0,
+		}).then(finish, (err) => {
+			addLog(`原生语音播报异常：${err?.message || err}`, "drop");
+			finish();
+		});
+		return;
+	}
+
+	if (typeof window.speechSynthesis === "undefined") {
 		const fakeMs = Math.max(900, 400 + text.length * 140);
 		setTimeout(finish, fakeMs);
 		return;
@@ -158,9 +194,7 @@ function submitCandidate(candidate) {
 	);
 
 	if (decision.action === "speak" || decision.action === "replace") {
-		if (decision.action === "replace" && typeof window.speechSynthesis !== "undefined") {
-			window.speechSynthesis.cancel();
-		}
+		if (decision.action === "replace") stopNativeOrWebTts();
 		if (decision.speak) speakUtterance(decision.speak);
 	}
 }
@@ -190,6 +224,9 @@ async function toggleCamera() {
 		btnHazardLoop.disabled = false;
 		statusDot.className = "dot online";
 		addLog("后置摄像头已开启（纯端侧模式）");
+		if (config.apiKey.trim() && !hazardTimer) {
+			toggleHazardLoop();
+		}
 	} catch (err) {
 		addLog(`无法开启摄像头：${err.message}`, "drop");
 	}
@@ -242,7 +279,8 @@ async function runHazardOnce() {
 	hazardBusy = true;
 	try {
 		const raw = await callQwenVision(HAZARD_PROMPT, b64);
-		const assessment = parseHazardReply(raw, [`frame-${Date.now()}`]);
+		const jsonMatch = raw.match(/\{[\s\S]*\}/);
+		const assessment = parseHazardReply(jsonMatch ? jsonMatch[0] : raw, [`frame-${Date.now()}`]);
 		const utterance = hazardToUtterance(assessment, Date.now());
 		if (utterance) {
 			submitCandidate(utterance);
@@ -332,7 +370,7 @@ function stopAllPlayback() {
 	drillTimers.forEach(clearTimeout);
 	drillTimers = [];
 	currentSpeakToken++;
-	if (typeof window.speechSynthesis !== "undefined") window.speechSynthesis.cancel();
+	stopNativeOrWebTts();
 	arbiterState = createArbiterState();
 	speechKindTag.textContent = "待机";
 	speechKindTag.className = "tag";
@@ -451,7 +489,7 @@ $("btnSaveConfig").addEventListener("click", () => {
 btnMute.addEventListener("click", () => {
 	muted = !muted;
 	btnMute.textContent = muted ? "🔇 已静音" : "🔊 语音开";
-	if (muted && typeof window.speechSynthesis !== "undefined") window.speechSynthesis.cancel();
+	if (muted) stopNativeOrWebTts();
 });
 
 btnCamera.addEventListener("click", toggleCamera);
