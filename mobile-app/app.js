@@ -104,14 +104,14 @@ function spokenText(utterance) {
 	return policy.formatSpokenText ? policy.formatSpokenText(utterance) : utterance.text;
 }
 
-function nativeTtsPlugin() {
-	return window.Capacitor?.Plugins?.TextToSpeech || null;
+function androidTtsBridge() {
+	return window.AndroidTTS || null;
 }
 
 function stopNativeOrWebTts() {
-	const tts = nativeTtsPlugin();
-	if (tts) {
-		try { void tts.stop(); } catch { /* ignore */ }
+	const bridge = androidTtsBridge();
+	if (bridge) {
+		try { bridge.stop(); } catch { /* ignore */ }
 	}
 	if (typeof window.speechSynthesis !== "undefined") {
 		try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
@@ -149,19 +149,16 @@ function speakUtterance(utterance) {
 		return;
 	}
 
-	const tts = nativeTtsPlugin();
-	if (tts) {
+	const bridge = androidTtsBridge();
+	if (bridge) {
 		stopNativeOrWebTts();
-		tts.speak({
-			text,
-			lang: "zh-CN",
-			rate: utterance.kind === "safety" ? 1.15 : 1.0,
-			pitch: 1.0,
-			volume: 1.0,
-		}).then(finish, (err) => {
+		try {
+			bridge.speak(text, utterance.kind === "safety" ? 1.15 : 1.0);
+		} catch (err) {
 			addLog(`原生语音播报异常：${err?.message || err}`, "drop");
-			finish();
-		});
+		}
+		const estMs = Math.max(900, 450 + text.length * (utterance.kind === "safety" ? 150 : 185));
+		setTimeout(finish, estMs);
 		return;
 	}
 

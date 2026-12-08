@@ -36,9 +36,61 @@ jobs:
 
       - name: Init Capacitor Android
         run: |
-          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor-community/text-to-speech@6
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
           npx cap add android
           npx cap sync android
+
+      - name: Inject native AndroidTTS bridge into MainActivity
+        run: |
+          cat <<'EOF' > android/app/src/main/java/com/warnfirst/app/MainActivity.java
+          package com.warnfirst.app;
+
+          import android.os.Bundle;
+          import android.speech.tts.TextToSpeech;
+          import android.webkit.JavascriptInterface;
+          import com.getcapacitor.BridgeActivity;
+          import java.util.Locale;
+
+          public class MainActivity extends BridgeActivity {
+              private TextToSpeech tts;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  tts = new TextToSpeech(this, status -> {
+                      if (status == TextToSpeech.SUCCESS) {
+                          tts.setLanguage(Locale.CHINA);
+                      }
+                  });
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      getBridge().getWebView().addJavascriptInterface(new Object() {
+                          @JavascriptInterface
+                          public void speak(String text, float rate) {
+                              if (tts != null) {
+                                  tts.setSpeechRate(rate);
+                                  tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "wf_" + System.currentTimeMillis());
+                              }
+                          }
+                          @JavascriptInterface
+                          public void stop() {
+                              if (tts != null) {
+                                  tts.stop();
+                              }
+                          }
+                      }, "AndroidTTS");
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (tts != null) {
+                      tts.stop();
+                      tts.shutdown();
+                  }
+                  super.onDestroy();
+              }
+          }
+          EOF
 
       - name: Grant Camera & Microphone permissions in AndroidManifest
         run: |
