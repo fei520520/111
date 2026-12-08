@@ -50,6 +50,10 @@ let hazardTimer = null;
 let hazardBusy = false;
 let drillTimers = [];
 let currentSpeakToken = 0;
+// Track recently alerted hazards so the same persistent obstacle doesn't deadlock the user's "how do I walk?" question.
+const acknowledgedHazards = new Map();
+let lastActiveHazardText = "";
+const SAME_HAZARD_SILENCE_MS = 15000;
 
 // DOM refs
 const $ = (id) => document.getElementById(id);
@@ -179,9 +183,30 @@ function speakUtterance(utterance) {
 
 function submitCandidate(candidate) {
 	const nowMs = Date.now();
+
+	// 1. Prevent safety deadlock: if the exact same hazard (latchKey) was already alerted within 15s,
+	// do NOT repeatedly yell "stop" or interrupt the user's "how should I walk?" answer.
+	if (candidate.kind === "safety" && candidate.latchKey) {
+		const lastAlertMs = acknowledgedHazards.get(candidate.latchKey);
+		if (lastAlertMs && nowMs - lastAlertMs < SAME_HAZARD_SILENCE_MS) {
+			addLog(`SKIP [safety] 已告警同一危险，避免打断绕行指导 · ${spokenText(candidate)}`, "drop");
+			return;
+		}
+	}
+
 	const policy = activePolicyEntry().policy;
 	const decision = decideUtterance(candidate, arbiterState, nowMs, policy);
 	arbiterState = decision.nextState;
+
+	// 2. Break interrupt-replay loop: when safety preempts an old task answer, drop the stale answer
+	// instead of endlessly re-queueing and repeating it after the warning.
+	if (decision.action === "replace" && candidate.kind === "safety" && decision.preemptedId) {
+		arbiterState = {
+			...arbiterState,
+			pending: arbiterState.pending.filter((u) => u.id !== decision.preemptedId),
+		};
+	}
+
 	updateHeader();
 
 	const detail = decision.reasonDetail ? ` (${decision.reasonDetail})` : "";
@@ -191,6 +216,10 @@ function submitCandidate(candidate) {
 	);
 
 	if (decision.action === "speak" || decision.action === "replace") {
+		if (candidate.kind === "safety") {
+			if (candidate.latchKey) acknowledgedHazards.set(candidate.latchKey, nowMs);
+			lastActiveHazardText = candidate.text;
+		}
 		if (decision.action === "replace") stopNativeOrWebTts();
 		if (decision.speak) speakUtterance(decision.speak);
 	}
@@ -282,6 +311,9 @@ async function runHazardOnce() {
 		if (utterance) {
 			submitCandidate(utterance);
 		} else {
+			// Path is clear again: reset acknowledged hazards so future dangers alert immediately.
+			acknowledgedHazards.clear();
+			lastActiveHazardText = "";
 			addLog("危险巡检：前方安全 (clear)");
 		}
 	} catch (err) {
@@ -325,7 +357,8 @@ async function handleUserAsk() {
 	const b64 = captureFrameBase64();
 	addLog(`用户提问：${q}`);
 	try {
-		const prompt = `你是第一视角语音助理，请用简洁中文（40字以内）直接回答用户问题。如果看不到请直说。\n用户问题：${q}`;
+		const hazardCtx = lastActiveHazardText ? `\n注意：系统刚刚已提醒过危险「${lastActiveHazardText}」，用户已经停下，请直接告诉他具体往哪边绕行或下一步怎么做，不要只重复让他停下。` : "";
+		const prompt = `你是第一视角语音助理，请用简洁中文（40字以内）直接回答用户问题。如果看不到请直说。${hazardCtx}\n用户问题：${q}`;
 		const answer = (await callQwenVision(prompt, b64)).trim();
 		submitCandidate({
 			id: `req-${Date.now()}`,
@@ -369,6 +402,8 @@ function stopAllPlayback() {
 	currentSpeakToken++;
 	stopNativeOrWebTts();
 	arbiterState = createArbiterState();
+	acknowledgedHazards.clear();
+	lastActiveHazardText = "";
 	speechKindTag.textContent = "待机";
 	speechKindTag.className = "tag";
 	speechText.textContent = "已停止播报并清空队列";
