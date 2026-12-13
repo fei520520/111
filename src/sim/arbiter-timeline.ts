@@ -35,6 +35,7 @@ import {
 	markFinished,
 	markSpoken,
 	takeNext,
+	takeNextBatch,
 	type ArbiterPolicy,
 	type ArbiterState,
 	type Utterance,
@@ -178,10 +179,11 @@ export function simulateTimeline(trace: Utterance[], policy: ArbiterPolicy, opti
 		events.push({ atMs, type, id: entry.id, kind: entry.kind, text: entry.text, detail, queueDepth: state.pending.length });
 	};
 
-	const startSpeaking = (utterance: Utterance, at: number, detail: string): void => {
+	const startSpeaking = (utterance: Utterance, at: number, detail: string, merged: Utterance[] = []): void => {
 		state = markSpoken(state, utterance, at);
 		const audibleAt = at + startDelayMs;
-		busyUntil = audibleAt + estimateSpeechMs(spokenTextForPolicy(utterance, policy), speechRate);
+		const spokenParts = [utterance, ...merged].map((item) => spokenTextForPolicy(item, policy));
+		busyUntil = audibleAt + estimateSpeechMs(spokenParts.join("，"), speechRate);
 		const entry = acc(utterance);
 		entry.outcome = "spoken";
 		entry.audibleAtMs ??= audibleAt;
@@ -201,6 +203,17 @@ export function simulateTimeline(trace: Utterance[], policy: ArbiterPolicy, opti
 		channel.push(segment);
 		openSegment = segment;
 		log(at, "speak", entry, entry.reason);
+		for (const extra of merged) {
+			state = markSpoken(state, extra, at);
+			state = { ...state, speaking: { utterance, atMs: at } };
+			const extraEntry = acc(extra);
+			extraEntry.outcome = "spoken";
+			extraEntry.audibleAtMs ??= audibleAt;
+			extraEntry.endMs = busyUntil;
+			extraEntry.starts += 1;
+			extraEntry.reason = "merged-safety-flood";
+			log(at, "speak", extraEntry, extraEntry.reason);
+		}
 	};
 
 	const reapExpired = (at: number): void => {
@@ -221,10 +234,10 @@ export function simulateTimeline(trace: Utterance[], policy: ArbiterPolicy, opti
 	const pump = (at: number): void => {
 		reapExpired(at);
 		while (!state.speaking) {
-			const next = takeNext(state, at);
+			const next = takeNextBatch(state, at, Boolean(policy.mergeSafetyFlood));
 			state = next.nextState;
-			if (!next.utterance) return;
-			startSpeaking(next.utterance, at, "channel-freed");
+			if (!next.head) return;
+			startSpeaking(next.head, at, "channel-freed", next.merged);
 		}
 	};
 
@@ -250,7 +263,8 @@ export function simulateTimeline(trace: Utterance[], policy: ArbiterPolicy, opti
 		}
 		if (openSegment && openSegment.id === speaking.utterance.id) {
 			openSegment.toMs = at;
-			openSegment.audibleToMs = Math.max(openSegment.audibleFromMs, Math.min(openSegment.toMs, at));
+			openSegment.audibleFromMs = Math.min(openSegment.audibleFromMs, at);
+			openSegment.audibleToMs = Math.min(openSegment.audibleToMs, at);
 			openSegment.cutShort = true;
 		}
 		openSegment = null;
@@ -433,6 +447,63 @@ export const SCENARIOS: SimScenario[] = [
 			u("h2", "safety", "注意，右侧有人经过", 300, "hazard", "hazard:person"),
 		],
 	},
+	{
+		id: "safety-deadlock",
+		label: "安全死锁：危险喊停后用户问怎么走",
+		description: "旧回答被台阶危险打断；用户停下后追问怎么绕行，同一台阶反复触发。旧策略会不断打断绕行回答并复读旧话，防死锁策略让绕行回答顺利播完，同时仍对新危险立刻抢占。",
+		build: () => [
+			u("a1", "task", "你面前是一条长走廊，左侧有三扇办公室门，右侧是玻璃隔断，尽头有一台饮水机。", 0, "request"),
+			u("h1", "safety", "停下，前面有向下台阶", 1500, "hazard", "hazard:step"),
+			u("q1", "task", "请向左转两步，沿着墙边绕过前方台阶再往前走。", 4200, "request"),
+			u("h2", "safety", "停下，前面有向下台阶", 5500, "hazard", "hazard:step"),
+			u("h3", "safety", "停下，前面有向下台阶", 9000, "hazard", "hazard:step"),
+			u("h4", "safety", "注意，右侧有电动车经过", 10000, "hazard", "hazard:traffic"),
+		],
+	},
+	{
+		id: "ambient-noise-storm",
+		label: "环境播报风暴中突发危险",
+		description: "连续的场景/变化播报（ambient）涌入，中途用户提问，紧接着突发危险。验证低优先级环境提示不会阻塞用户问答与安全预警。",
+		build: () => [
+			u("e1", "ambient", "已进入大厅，左侧有休息区", 0, "scene"),
+			u("e2", "ambient", "前方有人走过", 800, "scene-change"),
+			u("q1", "task", "电梯在哪个方向？", 1200, "request"),
+			u("h1", "safety", "小心，前方有防滑地垫翘起", 2000, "hazard", "hazard:step"),
+			u("e3", "ambient", "右侧灯光变亮了", 2600, "scene-change"),
+		],
+	},
+	{
+		id: "clarify-then-hazard",
+		label: "澄清提示中途突发危险",
+		description: "画面逆光模糊时系统正在请求用户调整视角（clarify），中途突然出现移动车辆（safety）。安全必须压倒一切，连澄清也要立刻让路。",
+		build: () => [
+			u("c1", "clarify", "前方画面太暗看不清，请稍微抬高手机并向右转一点。", 0, "clarify"),
+			u("h1", "safety", "停下，正前方有车辆靠近！", 1200, "hazard", "hazard:traffic"),
+		],
+	},
+	{
+		id: "multi-obstacle-detour",
+		label: "绕行途中连遇新障碍与二次追问",
+		description: "台阶喊停后用户问怎么绕，绕行途中又遇到头顶低矮横梁（新 latchKey），随后二次追问。验证同源不死锁、新源必抢占、追问不丢失。",
+		build: () => [
+			u("h1", "safety", "停下，前面有向下台阶", 0, "hazard", "hazard:step"),
+			u("q1", "task", "请向左绕行两步避开台阶。", 1800, "request"),
+			u("h2", "safety", "停下，前面有向下台阶", 2600, "hazard", "hazard:step"),
+			u("h3", "safety", "小心，头顶有低矮横梁！", 3200, "hazard", "hazard:obstacle-top"),
+			u("q2", "task", "低头通过后前方通道畅通，可以直行。", 4800, "request"),
+		],
+	},
+	{
+		id: "halt-preempts-caution",
+		label: "致命危险抢占轻度提醒",
+		description: "正在播报轻度提醒（caution：地面微湿）时，突然冲出致命危险（halt：高速电动车）；随后绕行回答期间出现轻度提醒。验证 halt 立刻抢占 caution，而 caution 不打断绕行回答。",
+		build: () => [
+			{ ...u("c1", "safety", "注意，前方地面有水渍有点滑，请留意脚下", 0, "hazard", "hazard:wet"), severity: "caution" },
+			{ ...u("h1", "safety", "停下，右侧有电动车高速驶来！", 600, "hazard", "hazard:traffic"), severity: "halt" },
+			u("q1", "task", "等电动车过去后，向右前方直走即可。", 2800, "request"),
+			{ ...u("c2", "safety", "注意，左侧路边有一个垃圾桶", 3400, "hazard", "hazard:bin"), severity: "caution" },
+		],
+	},
 ];
 
 export const SCENARIO_IDS = SCENARIOS.map((scenario) => scenario.id);
@@ -443,6 +514,7 @@ export function findScenario(id: string): SimScenario | null {
 
 const POLICY_LABELS: Record<string, string> = {
 	"safety-first": "安全优先（现行）",
+	"safety-guided": "安全优先（防死锁·绕行保护）",
 	"safety-compact": "安全优先（短句压缩 ≤6 字）",
 	"safety-first-oldcooldown": "安全优先（旧冷却，2026-10-29 前）",
 	fifo: "FIFO 基线（不抢占、不去重）",

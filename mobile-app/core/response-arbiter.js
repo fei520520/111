@@ -25,11 +25,19 @@ export const COOLDOWN_MS = { safety: 1500, clarify: 8000, task: 3000, ambient: 2
 export const DEFAULT_LIMITS = { maxPending: 6, recentWindowMs: 30000, duplicateTextWindowMs: 15000 };
 /** How often the same persistent danger may be repeated while it is still there. */
 export const HAZARD_REMINDER_MS = 3000;
+function safetySeverityOf(utterance) {
+    return utterance.severity === "caution" ? "caution" : "halt";
+}
 /** Default schedule: a more urgent kind may interrupt a less urgent one. */
 export function createSafetyFirstPolicy(options = {}) {
     const safetyKindCooldown = options.safetyKindCooldown ?? false;
     const userRequestKindCooldown = options.userRequestKindCooldown ?? false;
     const maxSafetyChars = typeof options.maxSafetyChars === "number" && options.maxSafetyChars > 0 ? Math.floor(options.maxSafetyChars) : null;
+    const demoteRepeatedHazard = options.demoteRepeatedHazard ?? false;
+    const dropPreemptedTask = options.dropPreemptedTask ?? false;
+    const hazardReminderMs = typeof options.hazardReminderMs === "number" && options.hazardReminderMs > 0 ? options.hazardReminderMs : HAZARD_REMINDER_MS;
+    const severityTiering = options.severityTiering ?? false;
+    const mergeSafetyFlood = options.mergeSafetyFlood ?? false;
     /**
      * One implementation for both "may this speak" and "why not", so the explanation cannot drift
      * from the decision. Returns the blocking rule, or null when the candidate is allowed.
@@ -48,7 +56,7 @@ export function createSafetyFirstPolicy(options = {}) {
                     newest = record.atMs;
             }
             if (newest >= 0)
-                return nowMs - newest >= HAZARD_REMINDER_MS ? null : "latch-reminder-interval";
+                return nowMs - newest >= hazardReminderMs ? null : "latch-reminder-interval";
         }
         const cooldown = COOLDOWN_MS[candidate.kind];
         const isUserRequest = candidate.kind === "task" && candidate.source === "request";
@@ -68,9 +76,31 @@ export function createSafetyFirstPolicy(options = {}) {
     };
     return {
         name: options.name ?? "safety-first",
-        shouldPreempt: (candidate, speaking) => PREEMPTIVE[candidate.kind] && PRIORITY[candidate.kind] < PRIORITY[speaking.utterance.kind],
+        shouldPreempt: (candidate, speaking, recent = [], nowMs = candidate.createdAtMs, limits = DEFAULT_LIMITS) => {
+            if (!PREEMPTIVE[candidate.kind])
+                return false;
+            if (demoteRepeatedHazard && candidate.kind === "safety" && candidate.latchKey) {
+                const alreadyAlerted = recent.some((record) => record.utterance.latchKey === candidate.latchKey && nowMs - record.atMs < limits.recentWindowMs);
+                if (alreadyAlerted)
+                    return false;
+            }
+            if (severityTiering && candidate.kind === "safety") {
+                const candSev = safetySeverityOf(candidate);
+                if (speaking.utterance.kind === "safety") {
+                    return candSev === "halt" && safetySeverityOf(speaking.utterance) === "caution";
+                }
+                if (candSev === "caution" && speaking.utterance.kind === "task") {
+                    return false;
+                }
+            }
+            return PRIORITY[candidate.kind] < PRIORITY[speaking.utterance.kind];
+        },
         repeatAllowed: (candidate, recent, nowMs, limits) => blockingRule(candidate, recent, nowMs, limits) === null,
+        ...(dropPreemptedTask
+            ? { shouldResumePreempted: (interrupted, preemptor) => !(preemptor.kind === "safety" && interrupted.kind === "task") }
+            : {}),
         explainRepeat: blockingRule,
+        ...(mergeSafetyFlood ? { mergeSafetyFlood: true } : {}),
         ...(maxSafetyChars === null
             ? {}
             : {
@@ -97,9 +127,10 @@ export function createArbiterState() {
 export function isExpired(utterance, nowMs) {
     return nowMs > utterance.createdAtMs + utterance.ttlMs;
 }
-/** Highest priority first; ties broken by creation time so older requests win. */
+/** Highest priority first; within `safety`, "halt" outranks "caution"; ties broken by creation time. */
 export function sortPending(pending) {
-    return [...pending].sort((a, b) => (PRIORITY[a.kind] - PRIORITY[b.kind]) || (a.createdAtMs - b.createdAtMs));
+    const severityRank = (u) => (u.kind === "safety" && u.severity === "caution" ? 1 : 0);
+    return [...pending].sort((a, b) => (PRIORITY[a.kind] - PRIORITY[b.kind]) || (severityRank(a) - severityRank(b)) || (a.createdAtMs - b.createdAtMs));
 }
 /**
  * Decide what happens to one candidate utterance.
@@ -131,9 +162,10 @@ export function decideUtterance(candidate, state, nowMs, policy = safetyFirstPol
     // Nothing is being spoken: take the channel.
     if (!state.speaking)
         return decision("speak", "channel-idle", candidate, pending);
-    if (policy.shouldPreempt(candidate, state.speaking)) {
+    if (policy.shouldPreempt(candidate, state.speaking, state.recent, nowMs, limits)) {
         const interrupted = state.speaking.utterance;
-        const resume = isExpired(interrupted, nowMs) ? null : interrupted;
+        const allowResume = policy.shouldResumePreempted ? policy.shouldResumePreempted(interrupted, candidate) : true;
+        const resume = !allowResume || isExpired(interrupted, nowMs) ? null : interrupted;
         const nextPending = resume ? sortPending([...pending, resume]) : pending;
         return decision("replace", "preempted-by-higher-priority", candidate, nextPending, interrupted.id, resume);
     }
@@ -162,4 +194,26 @@ export function takeNext(state, nowMs) {
     const pending = sortPending(state.pending).filter((utterance) => !isExpired(utterance, nowMs));
     const head = pending[0] ?? null;
     return { utterance: head, nextState: { ...state, pending: head ? pending.slice(1) : pending } };
+}
+/**
+ * Pull the next utterance, optionally batching up to 2 additional queued `safety` utterances into
+ * the same spoken alert so a hazard flood does not lose its tail to repeated TTS startup delays.
+ */
+export function takeNextBatch(state, nowMs, mergeSafety, maxBatch = 3) {
+    const pending = sortPending(state.pending).filter((utterance) => !isExpired(utterance, nowMs));
+    const head = pending[0] ?? null;
+    if (!head)
+        return { head: null, merged: [], nextState: { ...state, pending } };
+    if (!mergeSafety || head.kind !== "safety") {
+        return { head, merged: [], nextState: { ...state, pending: pending.slice(1) } };
+    }
+    const merged = [];
+    const rest = [];
+    for (const item of pending.slice(1)) {
+        if (item.kind === "safety" && merged.length + 1 < maxBatch)
+            merged.push(item);
+        else
+            rest.push(item);
+    }
+    return { head, merged, nextState: { ...state, pending: rest } };
 }

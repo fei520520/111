@@ -82,8 +82,8 @@
 				<h3>实时策略切换</h3>
 				<p class="desc">切换后立即生效，可对比不同策略在相同演练下的语音表现。</p>
 				<div class="policy-list" id="drillPolicyList">
-					<label class="radio-row"><input type="radio" name="drillPolicy" value="safety-first" checked /><span><b>安全优先（现行）</b>：危险抢占回答、追问不被冷却吃掉</span></label>
-					<label class="radio-row"><input type="radio" name="drillPolicy" value="safety-compact" /><span><b>安全优先（短句压缩 ≤6 字）</b>：洪峰场景大幅减少丢失</span></label>
+					<label class="radio-row"><input type="radio" name="drillPolicy" value="safety-guided" checked /><span><b>安全优先（精修防死锁）</b>：严重度分层、洪峰合并、不打断绕行</span></label>
+					<label class="radio-row"><input type="radio" name="drillPolicy" value="safety-first" /><span><b>安全优先（旧版）</b>：未分层、未合并（用于对比）</span></label>
 					<label class="radio-row"><input type="radio" name="drillPolicy" value="fifo" /><span><b>FIFO 基线</b>：不抢占、不去重（用于答辩对比）</span></label>
 				</div>
 			</div>

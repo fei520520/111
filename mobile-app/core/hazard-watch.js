@@ -72,6 +72,7 @@ export function hazardToUtterance(assessment, nowMs) {
     return {
         id: `${assessment.id}-${nowMs}`,
         kind: "safety",
+        severity: assessment.severity,
         text: assessment.speech,
         createdAtMs: nowMs,
         ttlMs: assessment.ttlMs,

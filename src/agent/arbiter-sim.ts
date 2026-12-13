@@ -30,6 +30,7 @@ import {
 	markSpoken,
 	safetyFirstPolicy,
 	takeNext,
+	takeNextBatch,
 	type ArbiterPolicy,
 	type ArbiterState,
 	type Utterance,
@@ -216,10 +217,11 @@ export function simulatePolicy(trace: Utterance[], policy: ArbiterPolicy, option
 	 */
 	const startedIds = new Set<string>();
 	const interruptedIds = new Set<string>();
-	const startSpeaking = (utterance: Utterance, at: number): void => {
+	const startSpeaking = (utterance: Utterance, at: number, merged: Utterance[] = []): void => {
 		state = markSpoken(state, utterance, at);
 		const audibleAt = at + startDelayMs;
-		busyUntil = audibleAt + estimateSpeechMs(spokenTextForPolicy(utterance, policy), speechRate);
+		const spokenParts = [utterance, ...merged].map((item) => spokenTextForPolicy(item, policy));
+		busyUntil = audibleAt + estimateSpeechMs(spokenParts.join("，"), speechRate);
 		const entry = record(utterance);
 		entry.outcome = "spoken";
 		// Keep the first audible moment: that is the latency the listener actually experienced, and
@@ -229,6 +231,19 @@ export function simulatePolicy(trace: Utterance[], policy: ArbiterPolicy, option
 		else {
 			startedIds.add(utterance.id);
 			noteDelay(utterance, audibleAt);
+		}
+		for (const extra of merged) {
+			state = markSpoken(state, extra, at);
+			// Restore `speaking` to head utterance so preemption/finish tracks the compound segment cleanly.
+			state = { ...state, speaking: { utterance, atMs: at } };
+			const extraEntry = record(extra);
+			extraEntry.outcome = "spoken";
+			extraEntry.audibleAtMs ??= audibleAt;
+			extraEntry.reason = "merged-safety-flood";
+			if (!startedIds.has(extra.id)) {
+				startedIds.add(extra.id);
+				noteDelay(extra, audibleAt);
+			}
 		}
 	};
 	/** Anything still waiting that has passed its ttl is lost; record it before it is pruned. */
@@ -244,10 +259,10 @@ export function simulatePolicy(trace: Utterance[], policy: ArbiterPolicy, option
 	const pump = (at: number): void => {
 		reapExpired(at);
 		while (!state.speaking) {
-			const next = takeNext(state, at);
+			const next = takeNextBatch(state, at, Boolean(policy.mergeSafetyFlood));
 			state = next.nextState;
-			if (!next.utterance) return;
-			startSpeaking(next.utterance, at);
+			if (!next.head) return;
+			startSpeaking(next.head, at, next.merged);
 		}
 	};
 
@@ -373,6 +388,15 @@ export interface PolicyComparison {
  */
 export const POLICY_VARIANTS = [
 	safetyFirstPolicy,
+	createSafetyFirstPolicy({
+		maxSafetyChars: 6,
+		demoteRepeatedHazard: true,
+		dropPreemptedTask: true,
+		hazardReminderMs: 10000,
+		severityTiering: true,
+		mergeSafetyFlood: true,
+		name: "safety-guided",
+	}),
 	createSafetyFirstPolicy({ maxSafetyChars: 6, name: "safety-compact" }),
 	createSafetyFirstPolicy({ safetyKindCooldown: true, userRequestKindCooldown: true, name: "safety-first-oldcooldown" }),
 	fifoPolicy,

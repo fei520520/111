@@ -6,18 +6,26 @@ import {
 	markFinished,
 	markSpoken,
 	safetyFirstPolicy,
-	takeNext,
+	takeNextBatch,
 } from "./core/response-arbiter.js";
 import { HAZARD_PROMPT, hazardToUtterance, parseHazardReply } from "./core/hazard-watch.js";
 
 const STORAGE_KEY = "warnfirst_standalone_cfg_v1";
 
 const POLICIES = {
-	"safety-first": { label: "安全优先（现行）", policy: safetyFirstPolicy },
-	"safety-compact": {
-		label: "安全优先（短句压缩 ≤6 字）",
-		policy: createSafetyFirstPolicy({ maxSafetyChars: 6, name: "safety-compact" }),
+	"safety-guided": {
+		label: "安全优先（精修防死锁）",
+		policy: createSafetyFirstPolicy({
+			maxSafetyChars: 6,
+			demoteRepeatedHazard: true,
+			dropPreemptedTask: true,
+			hazardReminderMs: 10000,
+			severityTiering: true,
+			mergeSafetyFlood: true,
+			name: "safety-guided",
+		}),
 	},
+	"safety-first": { label: "安全优先（旧版）", policy: safetyFirstPolicy },
 	fifo: { label: "FIFO 基线（不抢占）", policy: fifoPolicy },
 };
 
@@ -26,7 +34,7 @@ const defaultConfig = {
 	apiKey: "",
 	model: "qwen3-vl-plus",
 	intervalSec: 4,
-	policyId: "safety-first",
+	policyId: "safety-guided",
 };
 
 function loadConfig() {
@@ -53,6 +61,7 @@ let currentSpeakToken = 0;
 // Track recently alerted hazards so the same persistent obstacle doesn't deadlock the user's "how do I walk?" question.
 const acknowledgedHazards = new Map();
 let lastActiveHazardText = "";
+let preemptedTaskNeedsCue = false;
 const SAME_HAZARD_SILENCE_MS = 15000;
 
 // DOM refs
@@ -122,28 +131,67 @@ function stopNativeOrWebTts() {
 	}
 }
 
-function speakUtterance(utterance) {
-	const text = spokenText(utterance);
+function triggerHaptic(level) {
+	const bridge = androidTtsBridge();
+	if (bridge && typeof bridge.vibrate === "function") {
+		try { bridge.vibrate(level); return; } catch { /* fallback to web */ }
+	}
+	if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+		if (level === "halt") navigator.vibrate([220, 90, 260]);
+		else if (level === "caution") navigator.vibrate(120);
+		else navigator.vibrate(45);
+	}
+}
+
+function speakUtterance(utterance, merged = []) {
+	const parts = [utterance, ...merged].map((u) => spokenText(u));
+	const text = parts.join("，");
 	const nowMs = Date.now();
 	arbiterState = markSpoken(arbiterState, utterance, nowMs);
+	for (const extra of merged) {
+		arbiterState = markSpoken(arbiterState, extra, nowMs);
+		arbiterState = { ...arbiterState, speaking: { utterance, atMs: nowMs } };
+	}
 	updateHeader();
 
 	const kindLabels = { safety: "安全预警", clarify: "澄清", task: "回答", ambient: "环境" };
-	speechKindTag.textContent = kindLabels[utterance.kind] || utterance.kind;
+	speechKindTag.textContent = utterance.kind === "safety" && utterance.severity === "caution" ? "轻度留意" : (kindLabels[utterance.kind] || utterance.kind);
 	speechKindTag.className = `tag ${utterance.kind}`;
 	speechText.textContent = text;
-	if (utterance.kind === "safety") showBanner(text);
+	if (utterance.kind === "safety") {
+		showBanner(text);
+		triggerHaptic(utterance.severity === "caution" ? "caution" : "halt");
+	}
 
 	const token = ++currentSpeakToken;
 	const finish = () => {
 		if (token !== currentSpeakToken) return;
 		arbiterState = markFinished(arbiterState);
-		const next = takeNext(arbiterState, Date.now());
+		const policy = activePolicyEntry().policy;
+		const next = takeNextBatch(arbiterState, Date.now(), Boolean(policy.mergeSafetyFlood));
 		arbiterState = next.nextState;
 		updateHeader();
-		if (next.utterance) {
-			addLog(`续播队列 [${next.utterance.kind}]：${spokenText(next.utterance)}`, next.utterance.kind);
-			speakUtterance(next.utterance);
+		if (next.head) {
+			const mergedTag = next.merged.length > 0 ? ` (合并${next.merged.length + 1}条)` : "";
+			addLog(`续播队列 [${next.head.kind}]${mergedTag}：${[next.head, ...next.merged].map(spokenText).join("，")}`, next.head.kind);
+			speakUtterance(next.head, next.merged);
+		} else if (preemptedTaskNeedsCue && utterance.kind === "safety") {
+			preemptedTaskNeedsCue = false;
+			const cueText = "已停下，可问我怎么走";
+			speechKindTag.textContent = "引导";
+			speechKindTag.className = "tag";
+			speechText.textContent = cueText;
+			addLog(`自然过渡提示：${cueText}`);
+			const bridge = androidTtsBridge();
+			if (!muted) {
+				if (bridge) {
+					try { bridge.speak(cueText, 1.0); } catch { /* ignore */ }
+				} else if (typeof window.speechSynthesis !== "undefined") {
+					const cueMsg = new SpeechSynthesisUtterance(cueText);
+					cueMsg.lang = "zh-CN";
+					window.speechSynthesis.speak(cueMsg);
+				}
+			}
 		}
 	};
 
@@ -201,10 +249,14 @@ function submitCandidate(candidate) {
 	// 2. Break interrupt-replay loop: when safety preempts an old task answer, drop the stale answer
 	// instead of endlessly re-queueing and repeating it after the warning.
 	if (decision.action === "replace" && candidate.kind === "safety" && decision.preemptedId) {
+		preemptedTaskNeedsCue = true;
 		arbiterState = {
 			...arbiterState,
 			pending: arbiterState.pending.filter((u) => u.id !== decision.preemptedId),
 		};
+	}
+	if (candidate.kind === "task") {
+		preemptedTaskNeedsCue = false;
 	}
 
 	updateHeader();
@@ -382,6 +434,7 @@ function startVoiceAsk() {
 	const rec = new SR();
 	rec.lang = "zh-CN";
 	rec.interimResults = false;
+	triggerHaptic("tap");
 	btnVoiceAsk.textContent = "⏺";
 	rec.onresult = (e) => {
 		const text = e.results?.[0]?.[0]?.transcript || "";
@@ -404,6 +457,7 @@ function stopAllPlayback() {
 	arbiterState = createArbiterState();
 	acknowledgedHazards.clear();
 	lastActiveHazardText = "";
+	preemptedTaskNeedsCue = false;
 	speechKindTag.textContent = "待机";
 	speechKindTag.className = "tag";
 	speechText.textContent = "已停止播报并清空队列";

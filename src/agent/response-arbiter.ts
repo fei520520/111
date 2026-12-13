@@ -18,10 +18,13 @@
  */
 
 export type UtteranceKind = "safety" | "clarify" | "task" | "ambient";
+export type SafetySeverity = "halt" | "caution";
 
 export interface Utterance {
 	id: string;
 	kind: UtteranceKind;
+	/** Optional severity tier for `safety` utterances: "halt" outranks and may preempt "caution". */
+	severity?: SafetySeverity;
 	text: string;
 	createdAtMs: number;
 	/** After `createdAtMs + ttlMs` the utterance is worthless: it must never be spoken. */
@@ -103,9 +106,14 @@ export interface ArbiterLimits {
 export interface ArbiterPolicy {
 	name: string;
 	/** May `candidate` interrupt what is being spoken? */
-	shouldPreempt(candidate: Utterance, speaking: SpokenRecord): boolean;
+	shouldPreempt(candidate: Utterance, speaking: SpokenRecord, recent?: SpokenRecord[], nowMs?: number, limits?: ArbiterLimits): boolean;
 	/** May `candidate` be spoken given what was recently spoken? */
 	repeatAllowed(candidate: Utterance, recent: SpokenRecord[], nowMs: number, limits: ArbiterLimits): boolean;
+	/**
+	 * Optional: whether an interrupted utterance should be put back into the pending queue.
+	 * Defaults to true when omitted (preserving legacy resume behaviour).
+	 */
+	shouldResumePreempted?(interrupted: Utterance, preemptor: Utterance): boolean;
 	/**
 	 * Optional: name the rule that blocked a repeat. Called only after `repeatAllowed` returned
 	 * false, so implementing it cannot change any decision — it only makes the log specific.
@@ -116,6 +124,11 @@ export interface ArbiterPolicy {
 	 * Kept on the policy so both the simulator and timeline use the exact same duration model.
 	 */
 	formatSpokenText?(utterance: Utterance): string;
+	/**
+	 * Optional: when true, multiple queued `safety` utterances waiting at the head of the queue are
+	 * merged into one compound spoken alert instead of paying repeated start delays and dropping tails.
+	 */
+	mergeSafetyFlood?: boolean;
 }
 
 /** Smaller number = more urgent. */
@@ -157,8 +170,33 @@ export interface SafetyFirstOptions {
 	 * hazard floods and reduce tail TTL expiry / late delivery.
 	 */
 	maxSafetyChars?: number;
+	/**
+	 * When true, a repeated warning for the *same* `latchKey` that was already spoken inside
+	 * `recentWindowMs` is demoted to non-preemptive: it will not interrupt a routing answer ("how do I walk?").
+	 * A *new* hazard (different `latchKey`) still preempts immediately.
+	 */
+	demoteRepeatedHazard?: boolean;
+	/**
+	 * When true, a `task` utterance interrupted by `safety` is dropped instead of re-queued,
+	 * breaking the "interrupt -> replay stale answer -> interrupt again" loop.
+	 */
+	dropPreemptedTask?: boolean;
+	/** Override the reminder interval for keyed persistent dangers (defaults to `HAZARD_REMINDER_MS`). */
+	hazardReminderMs?: number;
+	/**
+	 * When true, `safety` utterances are tiered by `severity` ("halt" vs "caution"):
+	 * - "halt" may preempt an ongoing "caution" or lower-priority utterance immediately;
+	 * - "caution" does not interrupt an ongoing "halt" or an active `task` routing answer.
+	 */
+	severityTiering?: boolean;
+	/** When true, queued `safety` utterances are merged into one compound alert under hazard floods. */
+	mergeSafetyFlood?: boolean;
 	/** Name used in reports and logs. Defaults to "safety-first". */
 	name?: string;
+}
+
+function safetySeverityOf(utterance: Utterance): SafetySeverity {
+	return utterance.severity === "caution" ? "caution" : "halt";
 }
 
 /** Default schedule: a more urgent kind may interrupt a less urgent one. */
@@ -166,6 +204,11 @@ export function createSafetyFirstPolicy(options: SafetyFirstOptions = {}): Arbit
 	const safetyKindCooldown = options.safetyKindCooldown ?? false;
 	const userRequestKindCooldown = options.userRequestKindCooldown ?? false;
 	const maxSafetyChars = typeof options.maxSafetyChars === "number" && options.maxSafetyChars > 0 ? Math.floor(options.maxSafetyChars) : null;
+	const demoteRepeatedHazard = options.demoteRepeatedHazard ?? false;
+	const dropPreemptedTask = options.dropPreemptedTask ?? false;
+	const hazardReminderMs = typeof options.hazardReminderMs === "number" && options.hazardReminderMs > 0 ? options.hazardReminderMs : HAZARD_REMINDER_MS;
+	const severityTiering = options.severityTiering ?? false;
+	const mergeSafetyFlood = options.mergeSafetyFlood ?? false;
 	/**
 	 * One implementation for both "may this speak" and "why not", so the explanation cannot drift
 	 * from the decision. Returns the blocking rule, or null when the candidate is allowed.
@@ -180,7 +223,7 @@ export function createSafetyFirstPolicy(options: SafetyFirstOptions = {}): Arbit
 				if (nowMs - record.atMs >= limits.recentWindowMs) continue;
 				if (record.atMs > newest) newest = record.atMs;
 			}
-			if (newest >= 0) return nowMs - newest >= HAZARD_REMINDER_MS ? null : "latch-reminder-interval";
+			if (newest >= 0) return nowMs - newest >= hazardReminderMs ? null : "latch-reminder-interval";
 		}
 		const cooldown = COOLDOWN_MS[candidate.kind];
 		const isUserRequest = candidate.kind === "task" && candidate.source === "request";
@@ -198,9 +241,31 @@ export function createSafetyFirstPolicy(options: SafetyFirstOptions = {}): Arbit
 	};
 	return {
 		name: options.name ?? "safety-first",
-		shouldPreempt: (candidate, speaking) => PREEMPTIVE[candidate.kind] && PRIORITY[candidate.kind] < PRIORITY[speaking.utterance.kind],
+		shouldPreempt: (candidate, speaking, recent = [], nowMs = candidate.createdAtMs, limits = DEFAULT_LIMITS) => {
+			if (!PREEMPTIVE[candidate.kind]) return false;
+			if (demoteRepeatedHazard && candidate.kind === "safety" && candidate.latchKey) {
+				const alreadyAlerted = recent.some(
+					(record) => record.utterance.latchKey === candidate.latchKey && nowMs - record.atMs < limits.recentWindowMs,
+				);
+				if (alreadyAlerted) return false;
+			}
+			if (severityTiering && candidate.kind === "safety") {
+				const candSev = safetySeverityOf(candidate);
+				if (speaking.utterance.kind === "safety") {
+					return candSev === "halt" && safetySeverityOf(speaking.utterance) === "caution";
+				}
+				if (candSev === "caution" && speaking.utterance.kind === "task") {
+					return false;
+				}
+			}
+			return PRIORITY[candidate.kind] < PRIORITY[speaking.utterance.kind];
+		},
 		repeatAllowed: (candidate, recent, nowMs, limits) => blockingRule(candidate, recent, nowMs, limits) === null,
+		...(dropPreemptedTask
+			? { shouldResumePreempted: (interrupted: Utterance, preemptor: Utterance) => !(preemptor.kind === "safety" && interrupted.kind === "task") }
+			: {}),
 		explainRepeat: blockingRule,
+		...(mergeSafetyFlood ? { mergeSafetyFlood: true } : {}),
 		...(maxSafetyChars === null
 			? {}
 			: {
@@ -231,9 +296,12 @@ export function isExpired(utterance: Utterance, nowMs: number): boolean {
 	return nowMs > utterance.createdAtMs + utterance.ttlMs;
 }
 
-/** Highest priority first; ties broken by creation time so older requests win. */
+/** Highest priority first; within `safety`, "halt" outranks "caution"; ties broken by creation time. */
 export function sortPending(pending: Utterance[]): Utterance[] {
-	return [...pending].sort((a, b) => (PRIORITY[a.kind] - PRIORITY[b.kind]) || (a.createdAtMs - b.createdAtMs));
+	const severityRank = (u: Utterance): number => (u.kind === "safety" && u.severity === "caution" ? 1 : 0);
+	return [...pending].sort(
+		(a, b) => (PRIORITY[a.kind] - PRIORITY[b.kind]) || (severityRank(a) - severityRank(b)) || (a.createdAtMs - b.createdAtMs),
+	);
 }
 
 /**
@@ -283,9 +351,10 @@ export function decideUtterance(
 	// Nothing is being spoken: take the channel.
 	if (!state.speaking) return decision("speak", "channel-idle", candidate, pending);
 
-	if (policy.shouldPreempt(candidate, state.speaking)) {
+	if (policy.shouldPreempt(candidate, state.speaking, state.recent, nowMs, limits)) {
 		const interrupted = state.speaking.utterance;
-		const resume = isExpired(interrupted, nowMs) ? null : interrupted;
+		const allowResume = policy.shouldResumePreempted ? policy.shouldResumePreempted(interrupted, candidate) : true;
+		const resume = !allowResume || isExpired(interrupted, nowMs) ? null : interrupted;
 		const nextPending = resume ? sortPending([...pending, resume]) : pending;
 		return decision("replace", "preempted-by-higher-priority", candidate, nextPending, interrupted.id, resume);
 	}
@@ -318,4 +387,29 @@ export function takeNext(state: ArbiterState, nowMs: number): { utterance: Utter
 	const pending = sortPending(state.pending).filter((utterance) => !isExpired(utterance, nowMs));
 	const head = pending[0] ?? null;
 	return { utterance: head, nextState: { ...state, pending: head ? pending.slice(1) : pending } };
+}
+
+/**
+ * Pull the next utterance, optionally batching up to 2 additional queued `safety` utterances into
+ * the same spoken alert so a hazard flood does not lose its tail to repeated TTS startup delays.
+ */
+export function takeNextBatch(
+	state: ArbiterState,
+	nowMs: number,
+	mergeSafety: boolean,
+	maxBatch = 3,
+): { head: Utterance | null; merged: Utterance[]; nextState: ArbiterState } {
+	const pending = sortPending(state.pending).filter((utterance) => !isExpired(utterance, nowMs));
+	const head = pending[0] ?? null;
+	if (!head) return { head: null, merged: [], nextState: { ...state, pending } };
+	if (!mergeSafety || head.kind !== "safety") {
+		return { head, merged: [], nextState: { ...state, pending: pending.slice(1) } };
+	}
+	const merged: Utterance[] = [];
+	const rest: Utterance[] = [];
+	for (const item of pending.slice(1)) {
+		if (item.kind === "safety" && merged.length + 1 < maxBatch) merged.push(item);
+		else rest.push(item);
+	}
+	return { head, merged, nextState: { ...state, pending: rest } };
 }
