@@ -50,7 +50,8 @@ const POLICIES = {
 	"safety-guided": {
 		label: "安全优先（精修防死锁）",
 		policy: createSafetyFirstPolicy({
-			maxSafetyChars: 6,
+			maxSafetyChars: 16,
+			maxGuidanceChars: 12,
 			demoteRepeatedHazard: true,
 			dropPreemptedTask: true,
 			hazardReminderMs: 10000,
@@ -67,6 +68,7 @@ const defaultConfig = {
 	baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
 	apiKey: "",
 	model: "qwen3-vl-plus",
+	voice: "Cherry",
 	intervalSec: 4,
 	policyId: "safety-guided",
 	travelMode: "standard",
@@ -123,32 +125,31 @@ const FRAME_DIFF_THRESHOLD = 4.5;
 const REFLEX_TICK_MS = 180;
 const REFLEX_COOLDOWN_MS = 4000;
 
-const COMPANION_SYSTEM_PROMPT = `你是「先声」，一位陪伴盲人朋友出行的贴身智能语音伙伴，说话像豆包一样自然、温暖、口语化、反应快。
-规则：
-1. 用自然口语直接回答，控制在 25 到 50 字以内，不要用 Markdown、不要编号列表、不要念标点符号。
-2. 描述方位优先用时钟方向和步数（如“十点钟方向两步远”或“你左手边一米处”），绝不说“画面左上角”。
-3. 如果系统刚提醒过危险，请直接结合画面给出清晰安全的绕行方向，不要只重复说停下。
-4. 如果用户到了目标大致区域但画面里还没看到门牌或入口，请主动建议他点「转头确认」或慢慢向左右转一点镜头。
-5. 看不清或画面里没有就坦诚直说，绝不编造。`;
+const COMPANION_SYSTEM_PROMPT = `你是「先声」，一位并肩陪着盲人朋友走路的贴身出行伙伴。你的说话质感要像豆包一样自然、鲜活、亲切、有画面感，绝不能像冷冰冰的机器报幕员。
+表达准则：
+1. 【并肩第一视角】：永远站在他身旁说话，用“你正前方两步”“你右手边一米左右”“十一点钟方向”，严禁出现“画面中”“图片显示”“镜头里可以看到”这类机器词。
+2. 【先给结论再铺画面】：第一句话先直接给最关心的结论或行动方向（比如“前面通道挺宽敞的，可以放心直走”），接着用一两句自然口语描绘周围关键细节（材质、状态、距离或店面气息），需要时顺带留一句贴心互动（比如“要不要我帮你念念门上的牌子？”）。
+3. 【避障指路干脆自然】：如果刚提醒过障碍或危险，直接告诉他具体怎么绕（比如“那个吉他包就在你脚尖前两步，往左迈一大步就能轻松绕过去，左边是空的”），不要反复念叨“请停下”。
+4. 【纯口语无符号】：全程用顺畅的日常口语整句表达，通常 2 到 4 句话（约 35 到 90 字，按问题复杂度自然伸缩），严禁使用 Markdown、星号、编号列表或括号注释。看不清就坦诚温和地让他把手机稍微转一点。`;
 
-const COMBINED_SAFETY_FORECAST_PROMPT = `你是盲人用户的“眼睛”，负责即时避障与未来 2-8 秒动态风险预测。请结合连续两帧画面输出一个 JSON 对象（不要 Markdown）：
+const COMBINED_SAFETY_FORECAST_PROMPT = `你是盲人朋友的贴身领航员，负责即时避障与未来 2-8 秒动态风险预测。请用自然、具体、带方位和步数的人话表达，结合连续两帧画面只输出一个 JSON 对象（不要 Markdown）：
 {
   "hazard": {
     "kind": "obstacle | step | traffic | unclear | none",
     "severity": "halt | caution | clear",
-    "speech": "12字以内核心危险短句，安全则为空字符串",
-    "guidance": "6字以内绕行或动作建议（如 向左绕两步），无则为空",
+    "speech": "15字以内自然口语警报（带方位/距离，如 正前方两步有吉他包），安全则为空",
+    "guidance": "10字以内具体好懂的绕行动作（如 往左迈一步绕过去），无则为空",
     "confidence": 0.0
   },
   "forecast": {
     "kind": "vehicle-starting | approaching-traffic | door-closing | crowd-convergence | surface-transition | none",
     "timeHorizonSec": 3,
-    "speech": "16字以内动态风险预测（如 前方汽车约3秒后起步），无则为空",
-    "guidance": "6字以内避让建议（如 路边稍等），无则为空",
+    "speech": "16字以内自然风险预判（如 右前方汽车亮灯准备起步），无则为空",
+    "guidance": "10字以内避让建议（如 先靠路边等它开走），无则为空",
     "confidence": 0.0
   }
 }
-判断原则：宁可多提醒也绝不漏报危险；有障碍时尽量同时给出简短绕行建议 guidance。`;
+判断原则：宁可多提醒也绝不漏报危险；发现障碍时尽量同时给出自然具体的绕行 guidance。`;
 
 // DOM refs
 const $ = (id) => document.getElementById(id);
@@ -293,9 +294,54 @@ function androidTtsBridge() {
 	return window.AndroidTTS || null;
 }
 
+let activeCloudAudio = null;
+const pendingCloudTtsCallbacks = new Map();
+
+/** Repair streaming WAV RIFF/data placeholder sizes (~2GB) so Android WebView decodes audio cleanly. */
+function repairWavBytes(bytes) {
+	if (bytes.length < 44) return bytes;
+	const ascii = (off) => String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+	if (ascii(0) !== "RIFF" || ascii(8) !== "WAVE") return bytes;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let offset = 12;
+	while (offset + 8 <= bytes.length) {
+		const id = ascii(offset);
+		const size = view.getUint32(offset + 4, true);
+		if (id === "data") {
+			const actual = bytes.length - offset - 8;
+			const riffSize = bytes.length - 8;
+			if (size !== actual || view.getUint32(4, true) !== riffSize) {
+				const copy = new Uint8Array(bytes);
+				const outView = new DataView(copy.buffer);
+				outView.setUint32(offset + 4, actual, true);
+				outView.setUint32(4, riffSize, true);
+				return copy;
+			}
+			return bytes;
+		}
+		offset += 8 + size + (size % 2);
+	}
+	return bytes;
+}
+
+window.onNativeCloudTts = (cbId, b64, errMsg) => {
+	const handler = pendingCloudTtsCallbacks.get(cbId);
+	if (!handler) return;
+	pendingCloudTtsCallbacks.delete(cbId);
+	handler(b64, errMsg);
+};
+
 function stopNativeOrWebTts() {
 	activeNativeTtsFinish = null;
 	activeNativeTtsUid = "";
+	pendingCloudTtsCallbacks.clear();
+	if (activeCloudAudio) {
+		try {
+			activeCloudAudio.pause();
+			activeCloudAudio.src = "";
+		} catch { /* ignore */ }
+		activeCloudAudio = null;
+	}
 	const bridge = androidTtsBridge();
 	if (bridge) {
 		try { bridge.stop(); } catch { /* ignore */ }
@@ -335,7 +381,36 @@ function scheduleHandsFreeListen() {
 	}, 320);
 }
 
-function playSpeech(text, rate, onComplete) {
+function playLocalTtsOnly(text, rate, token, done) {
+	const bridge = androidTtsBridge();
+	if (bridge) {
+		const uid = `wf_${token}`;
+		activeNativeTtsUid = uid;
+		activeNativeTtsFinish = done;
+		try {
+			bridge.speak(text, rate, uid);
+		} catch (err) {
+			addLog(`原生语音播报异常：${err?.message || err}`, "drop");
+			done();
+			return;
+		}
+		setTimeout(done, Math.max(4000, 1500 + text.length * 320));
+		return;
+	}
+	if (typeof window.speechSynthesis === "undefined") {
+		setTimeout(done, Math.max(900, 400 + text.length * 140));
+		return;
+	}
+	window.speechSynthesis.cancel();
+	const msg = new SpeechSynthesisUtterance(text);
+	msg.lang = "zh-CN";
+	msg.rate = rate;
+	msg.onend = done;
+	msg.onerror = done;
+	window.speechSynthesis.speak(msg);
+}
+
+function playSpeech(text, rate, onComplete, preferFastLocal = false) {
 	const token = ++currentSpeakToken;
 	let doneCalled = false;
 	const done = () => {
@@ -350,38 +425,70 @@ function playSpeech(text, rate, onComplete) {
 	}
 
 	const bridge = androidTtsBridge();
-	if (bridge) {
-		if (isListening && typeof bridge.stopListening === "function") {
-			try { bridge.stopListening(); } catch { /* ignore */ }
-			setListeningUI(false, "🔊 播报中…（点此结束）");
-		}
-		stopNativeOrWebTts();
-		const uid = `wf_${token}`;
-		activeNativeTtsUid = uid;
-		activeNativeTtsFinish = done;
-		try {
-			bridge.speak(text, rate, uid);
-		} catch (err) {
-			addLog(`原生语音播报异常：${err?.message || err}`, "drop");
-			done();
-			return;
-		}
-		setTimeout(done, Math.max(4000, 1500 + text.length * 320));
+	if (bridge && isListening && typeof bridge.stopListening === "function") {
+		try { bridge.stopListening(); } catch { /* ignore */ }
+		setListeningUI(false, "🔊 播报中…（点此结束）");
+	}
+	stopNativeOrWebTts();
+
+	// Hybrid Dual-Engine TTS:
+	// - Emergency `halt` / `fast-reflex` ALWAYS takes 0ms local native TTS (`preferFastLocal = true`)!
+	// - Companion chat / guidance uses DashScope `qwen3-tts-flash` neural human voice (Cherry/Serena/Ethan)
+	//   when configured, seamlessly falling back to local TTS on timeout or non-DashScope endpoints.
+	const useNeuralVoice =
+		!preferFastLocal &&
+		config.voice &&
+		config.voice !== "local" &&
+		config.apiKey.trim() &&
+		bridge &&
+		typeof bridge.synthesizeCloudTts === "function";
+
+	if (useNeuralVoice) {
+		let origin = "https://dashscope.aliyuncs.com";
+		try { origin = new URL(config.baseUrl).origin; } catch { /* default dashscope */ }
+		const endpoint = `${origin}/api/v1/services/aigc/multimodal-generation/generation`;
+		const cbId = `ctts_${token}_${Date.now()}`;
+
+		pendingCloudTtsCallbacks.set(cbId, (b64, errMsg) => {
+			if (token !== currentSpeakToken) return;
+			if (!b64 || errMsg) {
+				playLocalTtsOnly(text, rate, token, done);
+				return;
+			}
+			try {
+				const binStr = atob(b64);
+				const rawBytes = new Uint8Array(binStr.length);
+				for (let i = 0; i < binStr.length; i++) rawBytes[i] = binStr.charCodeAt(i);
+				const wavBytes = repairWavBytes(rawBytes);
+				const blob = new Blob([wavBytes], { type: "audio/wav" });
+				const url = URL.createObjectURL(blob);
+				const audio = new Audio(url);
+				activeCloudAudio = audio;
+				const cleanup = () => {
+					URL.revokeObjectURL(url);
+					if (activeCloudAudio === audio) activeCloudAudio = null;
+					done();
+				};
+				audio.onended = cleanup;
+				audio.onerror = () => {
+					URL.revokeObjectURL(url);
+					if (activeCloudAudio === audio) activeCloudAudio = null;
+					playLocalTtsOnly(text, rate, token, done);
+				};
+				audio.play().catch(() => {
+					URL.revokeObjectURL(url);
+					playLocalTtsOnly(text, rate, token, done);
+				});
+			} catch {
+				playLocalTtsOnly(text, rate, token, done);
+			}
+		});
+
+		bridge.synthesizeCloudTts(endpoint, config.apiKey.trim(), text.slice(0, 550), config.voice, cbId);
 		return;
 	}
 
-	if (typeof window.speechSynthesis === "undefined") {
-		setTimeout(done, Math.max(900, 400 + text.length * 140));
-		return;
-	}
-
-	window.speechSynthesis.cancel();
-	const msg = new SpeechSynthesisUtterance(text);
-	msg.lang = "zh-CN";
-	msg.rate = rate;
-	msg.onend = done;
-	msg.onerror = done;
-	window.speechSynthesis.speak(msg);
+	playLocalTtsOnly(text, rate, token, done);
 }
 
 function afterChannelFreed(lastUtterance) {
@@ -440,9 +547,15 @@ function speakUtterance(utterance, merged = []) {
 		triggerHaptic(utterance.severity === "caution" ? "caution" : "halt");
 	}
 
-	playSpeech(text, utterance.kind === "safety" ? 1.16 : 1.02, () => {
-		afterChannelFreed(utterance);
-	});
+	const isUrgentHalt = utterance.kind === "safety" && utterance.severity !== "caution";
+	playSpeech(
+		text,
+		isUrgentHalt ? 1.14 : 1.0,
+		() => {
+			afterChannelFreed(utterance);
+		},
+		isUrgentHalt,
+	);
 }
 
 function submitCandidate(candidate) {
@@ -843,8 +956,8 @@ async function streamOrFetchQwenChat(userText, base64Jpeg, memSnapshot, onFirstC
 		body: JSON.stringify({
 			model: config.model.trim() || "qwen3-vl-plus",
 			messages,
-			temperature: 0.4,
-			max_tokens: 220,
+			temperature: 0.55,
+			max_tokens: 320,
 			stream: true,
 		}),
 		signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(14000) : undefined,
@@ -903,7 +1016,11 @@ async function streamOrFetchQwenChat(userText, base64Jpeg, memSnapshot, onFirstC
 				fullReply += delta;
 				pendingClause += delta;
 
-				const punctMatch = pendingClause.match(/^([\s\S]{5,}?[，,。！？!？；;])([\s\S]*)$/);
+				// Natural prosody chunking: first clause at >=12 chars on any pause; later chunks on full sentence endings (or >=24 chars comma) so TTS never stutters.
+				const pattern = !firstEmitted
+					? /^([\s\S]{12,}?[，,。！？!？；;])([\s\S]*)$/
+					: /^([\s\S]{10,}?[。！？!？；;]|[\s\S]{24,}?[，,])([\s\S]*)$/;
+				const punctMatch = pendingClause.match(pattern);
 				if (punctMatch) {
 					const head = punctMatch[1];
 					pendingClause = punctMatch[2] || "";
@@ -959,7 +1076,14 @@ async function handleUserAsk(overrideText = "") {
 	addLog(`我说：${q}`);
 
 	const bridge = androidTtsBridge();
-	const canNativeChunkStream = Boolean(bridge && typeof bridge.speakChunk === "function" && !arbiterState.speaking);
+	// Use local chunk streaming when user selects ultra-fast local voice; when neural human voice (Cherry/Serena/Ethan)
+	// is selected, synthesize the full expressive reply with `qwen3-tts-flash` for human-grade naturalness!
+	const canNativeChunkStream = Boolean(
+		config.voice === "local" &&
+		bridge &&
+		typeof bridge.speakChunk === "function" &&
+		!arbiterState.speaking,
+	);
 
 	if (!canNativeChunkStream) {
 		// Standard path (web browser or channel currently busy -> arbitrate whole reply cleanly)
@@ -1438,6 +1562,7 @@ $("btnExportTelemetry").addEventListener("click", async () => {
 $("cfgBaseUrl").value = config.baseUrl;
 $("cfgApiKey").value = config.apiKey;
 $("cfgModel").value = config.model;
+if ($("cfgVoice")) $("cfgVoice").value = config.voice || "Cherry";
 $("cfgInterval").value = String(config.intervalSec);
 
 document.querySelectorAll('input[name="drillPolicy"]').forEach((radio) => {
@@ -1455,6 +1580,7 @@ $("btnSaveConfig").addEventListener("click", () => {
 	config.baseUrl = $("cfgBaseUrl").value.trim() || defaultConfig.baseUrl;
 	config.apiKey = $("cfgApiKey").value.trim();
 	config.model = $("cfgModel").value.trim() || defaultConfig.model;
+	if ($("cfgVoice")) config.voice = $("cfgVoice").value || "Cherry";
 	config.intervalSec = Math.max(2, Number($("cfgInterval").value) || 4);
 	saveConfig(config);
 	$("saveHint").textContent = "已保存到本机！";

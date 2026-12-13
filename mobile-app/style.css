@@ -306,7 +306,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .full-width { width: 100%; }
 
 .ask-bar { display: flex; gap: 8px; }
-.ask-bar input, .field input {
+.ask-bar input, .field input, .field select {
 	flex: 1;
 	background: #0b1120;
 	border: 1px solid var(--border);

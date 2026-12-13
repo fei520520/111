@@ -60,12 +60,20 @@ jobs:
           import android.speech.SpeechRecognizer;
           import android.speech.tts.TextToSpeech;
           import android.speech.tts.UtteranceProgressListener;
+          import android.util.Base64;
           import android.webkit.JavascriptInterface;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
           import java.util.ArrayList;
           import java.util.Locale;
+          import org.json.JSONObject;
 
           public class MainActivity extends BridgeActivity {
               private TextToSpeech tts;
@@ -131,6 +139,72 @@ jobs:
                   });
               }
 
+              private byte[] readAllBytesCompat(InputStream is) throws Exception {
+                  ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  int n;
+                  while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+                  return bos.toByteArray();
+              }
+
+              private void runCloudTtsAsync(String endpoint, String apiKey, String text, String voice, String cbId) {
+                  new Thread(() -> {
+                      HttpURLConnection conn = null;
+                      try {
+                          JSONObject inputObj = new JSONObject();
+                          inputObj.put("text", text);
+                          inputObj.put("voice", (voice != null && !voice.isEmpty()) ? voice : "Cherry");
+                          inputObj.put("language_type", "Chinese");
+                          JSONObject reqBody = new JSONObject();
+                          reqBody.put("model", "qwen3-tts-flash");
+                          reqBody.put("input", inputObj);
+
+                          conn = (HttpURLConnection) new URL(endpoint).openConnection();
+                          conn.setRequestMethod("POST");
+                          conn.setConnectTimeout(4500);
+                          conn.setReadTimeout(6500);
+                          conn.setDoOutput(true);
+                          conn.setRequestProperty("Content-Type", "application/json");
+                          conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+                          byte[] payload = reqBody.toString().getBytes(StandardCharsets.UTF_8);
+                          try (OutputStream os = conn.getOutputStream()) {
+                              os.write(payload);
+                          }
+                          int code = conn.getResponseCode();
+                          InputStream respStream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+                          String respStr = respStream != null ? new String(readAllBytesCompat(respStream), StandardCharsets.UTF_8) : "{}";
+                          if (code < 200 || code >= 300) {
+                              evalJs("window.onNativeCloudTts && window.onNativeCloudTts(" + quoteJs(cbId) + ", '', " + quoteJs("HTTP_" + code) + ")");
+                              return;
+                          }
+                          JSONObject root = new JSONObject(respStr);
+                          JSONObject audioObj = root.optJSONObject("output") != null ? root.optJSONObject("output").optJSONObject("audio") : null;
+                          if (audioObj == null) {
+                              evalJs("window.onNativeCloudTts && window.onNativeCloudTts(" + quoteJs(cbId) + ", '', 'no_audio')");
+                              return;
+                          }
+                          String b64 = audioObj.optString("data", "");
+                          String audioUrl = audioObj.optString("url", "");
+                          if (b64.isEmpty() && !audioUrl.isEmpty()) {
+                              HttpURLConnection dl = (HttpURLConnection) new URL(audioUrl).openConnection();
+                              dl.setConnectTimeout(4000);
+                              dl.setReadTimeout(5000);
+                              try (InputStream ais = dl.getInputStream()) {
+                                  byte[] wavBytes = readAllBytesCompat(ais);
+                                  b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP);
+                              } finally {
+                                  dl.disconnect();
+                              }
+                          }
+                          evalJs("window.onNativeCloudTts && window.onNativeCloudTts(" + quoteJs(cbId) + ", " + quoteJs(b64) + ", '')");
+                      } catch (Exception ex) {
+                          evalJs("window.onNativeCloudTts && window.onNativeCloudTts(" + quoteJs(cbId) + ", '', " + quoteJs(ex.getMessage()) + ")");
+                      } finally {
+                          if (conn != null) conn.disconnect();
+                      }
+                  }).start();
+              }
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -182,6 +256,10 @@ jobs:
                           @JavascriptInterface
                           public void stopListening() {
                               stopNativeListening();
+                          }
+                          @JavascriptInterface
+                          public void synthesizeCloudTts(String endpoint, String apiKey, String text, String voice, String cbId) {
+                              runCloudTtsAsync(endpoint, apiKey, text, voice, cbId);
                           }
                           @JavascriptInterface
                           public void vibrate(String level) {

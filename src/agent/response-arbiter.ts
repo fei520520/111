@@ -174,6 +174,8 @@ export interface SafetyFirstOptions {
 	 * hazard floods and reduce tail TTL expiry / late delivery.
 	 */
 	maxSafetyChars?: number;
+	/** Optional character cap for fused `guidance` detour phrases (defaults to 6). */
+	maxGuidanceChars?: number;
 	/**
 	 * When true, a repeated warning for the *same* `latchKey` that was already spoken inside
 	 * `recentWindowMs` is demoted to non-preemptive: it will not interrupt a routing answer ("how do I walk?").
@@ -208,6 +210,7 @@ export function createSafetyFirstPolicy(options: SafetyFirstOptions = {}): Arbit
 	const safetyKindCooldown = options.safetyKindCooldown ?? false;
 	const userRequestKindCooldown = options.userRequestKindCooldown ?? false;
 	const maxSafetyChars = typeof options.maxSafetyChars === "number" && options.maxSafetyChars > 0 ? Math.floor(options.maxSafetyChars) : null;
+	const maxGuidanceChars = typeof options.maxGuidanceChars === "number" && options.maxGuidanceChars > 0 ? Math.floor(options.maxGuidanceChars) : 6;
 	const demoteRepeatedHazard = options.demoteRepeatedHazard ?? false;
 	const dropPreemptedTask = options.dropPreemptedTask ?? false;
 	const hazardReminderMs = typeof options.hazardReminderMs === "number" && options.hazardReminderMs > 0 ? options.hazardReminderMs : HAZARD_REMINDER_MS;
@@ -283,7 +286,7 @@ export function createSafetyFirstPolicy(options: SafetyFirstOptions = {}): Arbit
 						const cleaned = candidate.replace(/[和与及跟的了在有请要会能，,、]+$/, "");
 						const core = cleaned || candidate;
 						const rawDetour = utterance.guidance?.trim().replace(/^(?:请|先|可以)[，,、\s]*/, "") || "";
-						const detour = rawDetour.slice(0, 6).replace(/[和与及跟的了在有请要会能，,、]+$/, "");
+						const detour = rawDetour.slice(0, maxGuidanceChars).replace(/[和与及跟的了在有请要会能，,、]+$/, "");
 						return detour ? `${core}，${detour}` : core;
 					},
 				}),

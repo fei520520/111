@@ -163,6 +163,15 @@
 					<input type="text" id="cfgModel" placeholder="qwen3-vl-plus" />
 				</label>
 				<label class="field">
+					<span>语音音色（危险急停始终走 0ms 本地极速音）</span>
+					<select id="cfgVoice">
+						<option value="Cherry">真人超自然女声 · Cherry（亲切灵动，推荐）</option>
+						<option value="Serena">真人超自然女声 · Serena（温柔舒缓）</option>
+						<option value="Ethan">真人超自然男声 · Ethan（沉稳清晰）</option>
+						<option value="local">仅用手机本地离线系统音（零流量极速）</option>
+					</select>
+				</label>
+				<label class="field">
 					<span>云端皮层巡检间隔（秒）</span>
 					<input type="number" id="cfgInterval" min="2" max="15" step="1" />
 				</label>
