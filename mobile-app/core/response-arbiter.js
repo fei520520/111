@@ -109,7 +109,11 @@ export function createSafetyFirstPolicy(options = {}) {
                         return utterance.text;
                     const stripped = utterance.text.trim().replace(/^(?:小心|注意|请)[，,、\s]*/, "");
                     const base = stripped || utterance.text.trim();
-                    return base.slice(0, maxSafetyChars);
+                    // Prefer the first natural clause before punctuation when it fits closely.
+                    const firstClause = base.split(/[，,。！!；;]/)[0]?.trim() || base;
+                    const candidate = firstClause.length <= maxSafetyChars + 2 ? firstClause : base.slice(0, maxSafetyChars);
+                    const cleaned = candidate.replace(/[和与及跟的了在有请要会能，,、]+$/, "");
+                    return cleaned || candidate;
                 },
             }),
     };
