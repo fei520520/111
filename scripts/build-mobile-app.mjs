@@ -14,6 +14,8 @@ const CORE_FILES = [
 	"compass-scan-tracker.js",
 	"travel-mode.js",
 	"dialogue-memory.js",
+	"fast-reflex.js",
+	"telemetry-stats.js",
 ];
 
 mkdirSync(targetCore, { recursive: true });

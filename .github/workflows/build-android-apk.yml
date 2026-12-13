@@ -160,6 +160,15 @@ jobs:
                               }
                           }
                           @JavascriptInterface
+                          public void speakChunk(String text, float rate, String utteranceId, boolean flush) {
+                              if (tts != null) {
+                                  tts.setSpeechRate(rate);
+                                  String uid = (utteranceId != null && !utteranceId.isEmpty()) ? utteranceId : ("wf_" + System.currentTimeMillis());
+                                  int mode = flush ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD;
+                                  tts.speak(text, mode, null, uid);
+                              }
+                          }
+                          @JavascriptInterface
                           public void stop() {
                               if (tts != null) {
                                   tts.stop();

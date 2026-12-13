@@ -6,7 +6,7 @@
 	<meta name="theme-color" content="#0f172a" />
 	<meta name="apple-mobile-web-app-capable" content="yes" />
 	<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-	<title>先声 Warnfirst · 安全优先视障出行助手</title>
+	<title>先声 Warnfirst · 专业级视障出行系统</title>
 	<link rel="manifest" href="./manifest.json" />
 	<link rel="icon" href="./icon.svg" type="image/svg+xml" />
 	<link rel="stylesheet" href="./style.css" />
@@ -16,15 +16,33 @@
 		<div class="brand">
 			<span class="dot" id="statusDot"></span>
 			<div>
-				<div class="brand-title">先声 Warnfirst</div>
-				<div class="brand-sub" id="policyBadge">安全优先（精修防死锁）</div>
+				<div class="brand-title">先声 Warnfirst <small class="ver-tag">v2.0</small></div>
+				<div class="brand-sub" id="policyBadge">快慢双层架构 · 流式全双工</div>
 			</div>
 		</div>
 		<div class="top-actions">
+			<button class="btn-blind" id="btnBlindCanvas" aria-label="开启全屏盲操模式">🕶️ 盲操</button>
 			<button class="btn-sos" id="btnSos" aria-label="紧急求助">🆘 求助</button>
-			<button class="btn-ghost" id="btnMute" aria-label="静音切换">🔊 语音开</button>
+			<button class="btn-ghost" id="btnMute" aria-label="静音切换">🔊</button>
 		</div>
 	</header>
+
+	<!-- Blind-First Full-Screen Gesture Canvas (zero visual clutter, 100% eyes-free touch & earcon driven) -->
+	<div class="blind-overlay hidden" id="blindOverlay" role="application" aria-label="全屏盲操面板：单击对话，双击读文字，左右滑转头确认，长按紧急求助">
+		<div class="blind-top">
+			<span class="blind-badge">🕶️ 全屏盲操模式（免视触控 + 耳标音反馈）</span>
+			<button class="btn-ghost" id="btnExitBlind">退出盲操</button>
+		</div>
+		<div class="blind-surface" id="blindSurface">
+			<div class="blind-live-text" id="blindLiveText" aria-live="assertive">准备就绪，轻点屏幕任意位置开始说话</div>
+			<div class="blind-guide">
+				<div>👆 <b>单击任意处</b>：开口说话 / 打断重说</div>
+				<div>👆👆 <b>双击任意处</b>：拍照朗读眼前文字/门牌</div>
+				<div>👈👉 <b>左右滑动</b>：主动转头确认目标入口</div>
+				<div>✋ <b>长按 1.2 秒</b>：SOS 紧急求助</div>
+			</div>
+		</div>
+	</div>
 
 	<main class="viewport">
 		<!-- Tab 1: 实时辅助 -->
@@ -41,7 +59,7 @@
 				<div class="camera-placeholder" id="cameraPlaceholder">
 					<div class="ph-icon">📷</div>
 					<div class="ph-text">点击下方开启摄像头</div>
-					<div class="ph-hint">8 大端侧核心引擎 · 本地遮挡/断网兜底 + 动态风险预测</div>
+					<div class="ph-hint">30ms 端侧几何 TTC 快反射 + 云端 SSE 流式语义皮层</div>
 				</div>
 				<div class="hazard-banner hidden" id="hazardBanner"></div>
 			</div>
@@ -51,7 +69,7 @@
 				<button class="btn-scan" id="btnActiveScan" title="到达大致位置后引导转头确认入口">🧭 转头确认</button>
 			</div>
 
-			<div class="speech-card">
+			<div class="speech-card" aria-live="polite">
 				<div class="speech-meta">
 					<span class="tag" id="speechKindTag">待机</span>
 					<span class="queue-info" id="queueInfo">队列 0</span>
@@ -61,11 +79,11 @@
 
 			<div class="controls-row">
 				<button class="btn-primary" id="btnCamera">开启摄像头</button>
-				<button class="btn-secondary" id="btnHazardLoop" disabled>开启安全+预测巡检</button>
+				<button class="btn-secondary" id="btnHazardLoop" disabled>开启双层安全巡检</button>
 			</div>
 
 			<div class="voice-call-row">
-				<button class="btn-call" id="btnVoiceCall">🎙️ 开始连续语音对话（像豆包一样聊）</button>
+				<button class="btn-call" id="btnVoiceCall">🎙️ 连续流式语音对话（首句秒回）</button>
 				<button class="btn-secondary btn-ocr" id="btnReadText" title="一键朗读眼前文字">📖 读文字</button>
 			</div>
 
@@ -77,7 +95,7 @@
 
 			<div class="log-panel">
 				<div class="log-header">
-					<span>声道仲裁与记忆日志</span>
+					<span>双层反射与声道仲裁日志</span>
 					<div>
 						<button class="btn-link" id="btnResetMemory">清空记忆</button>
 						<button class="btn-link" id="btnClearLog">清空日志</button>
@@ -91,9 +109,10 @@
 		<section class="tab-panel" id="tab-drill">
 			<div class="card">
 				<h3>全板块离线演练（零网络依赖 · 现场答辩直出）</h3>
-				<p class="desc">直接驱动同源 8 大核心模块 + 手机原生 TTS 与分级震动。</p>
+				<p class="desc">直接驱动同源 10 大核心引擎 + 耳标音 + 手机原生流式 TTS 与分级震动。</p>
 				<div class="drill-grid">
-					<button class="btn-danger" id="btnDrillPreempt">⚡ 危险+绕行同句融合抢占（去卫生间遇障碍）</button>
+					<button class="btn-danger" id="btnDrillReflex">⚡ 30ms 端侧几何 TTC 快反射（物体急速逼近急停）</button>
+					<button class="btn-secondary" id="btnDrillPreempt">🚧 危险+绕行同句融合抢占（去卫生间遇障碍）</button>
 					<button class="btn-secondary" id="btnDrillForecast">🚗 多场景动态风险预测（汽车3秒起步 + 门闭合）</button>
 					<button class="btn-secondary" id="btnDrillScan">🧭 主动引导盲人转头确认门牌（中途遇险保护）</button>
 					<button class="btn-secondary" id="btnDrillLocalGuard">🌑 端侧零延迟安全兜底（镜头遮挡 / 断网熔断）</button>
@@ -113,11 +132,24 @@
 			</div>
 		</section>
 
-		<!-- Tab 3: 设置 -->
+		<!-- Tab 3: 设置与遥测 -->
 		<section class="tab-panel" id="tab-settings">
 			<div class="card">
+				<h3>端侧真机性能遥测仪表盘（P50 / P95）</h3>
+				<p class="desc">实时统计真机运行延迟与仲裁指标，可一键复制 JSON 实验报告写进论文/答辩。</p>
+				<div class="telemetry-grid" id="telemetryGrid">
+					<div class="tele-box"><span>流式首字 TTFT</span><b id="teleTtft">--</b></div>
+					<div class="tele-box"><span>云端视觉 RTT</span><b id="teleVlm">--</b></div>
+					<div class="tele-box"><span>端侧快反射耗时</span><b id="teleReflex">--</b></div>
+					<div class="tele-box"><span>仲裁数 / 抢占率</span><b id="teleArbiter">0 / 0%</b></div>
+				</div>
+				<button class="btn-secondary full-width" id="btnExportTelemetry">📊 复制真机遥测 JSON 实验报告</button>
+				<div class="save-hint" id="teleExportHint"></div>
+			</div>
+
+			<div class="card">
 				<h3>模型与 API 配置（仅保存在本机）</h3>
-				<p class="desc">纯端侧直连多模态接口，无需电脑服务端。</p>
+				<p class="desc">纯端侧 SSE 流式直连多模态接口，无需电脑服务端。</p>
 				<label class="field">
 					<span>API Base URL</span>
 					<input type="url" id="cfgBaseUrl" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" />
@@ -131,7 +163,7 @@
 					<input type="text" id="cfgModel" placeholder="qwen3-vl-plus" />
 				</label>
 				<label class="field">
-					<span>安全+风险预测巡检间隔（秒）</span>
+					<span>云端皮层巡检间隔（秒）</span>
 					<input type="number" id="cfgInterval" min="2" max="15" step="1" />
 				</label>
 				<button class="btn-primary full-width" id="btnSaveConfig">保存配置</button>
@@ -139,8 +171,8 @@
 			</div>
 
 			<div class="card">
-				<h3>关于先声 Warnfirst</h3>
-				<p class="desc">版本：v1.2.0-standalone · 端侧完整集成 8 大同源引擎：<code>response-arbiter</code>、<code>hazard-watch</code>、<code>risk-forecast</code>、<code>view-guidance</code>、<code>local-safety-guard</code>、<code>compass-scan-tracker</code>、<code>travel-mode</code>、<code>dialogue-memory</code>。</p>
+				<h3>关于先声 Warnfirst v2.0</h3>
+				<p class="desc">架构：端侧 30ms 几何 TTC 快反射 + 云端 SSE 流式皮层 · 同源 10 大 TypeScript 引擎驱动。</p>
 			</div>
 		</section>
 	</main>
@@ -148,7 +180,7 @@
 	<nav class="tabbar">
 		<button class="tab-btn active" data-tab="tab-live"><span>📷</span><b>实时辅助</b></button>
 		<button class="tab-btn" data-tab="tab-drill"><span>⚡</span><b>离线演练</b></button>
-		<button class="tab-btn" data-tab="tab-settings"><span>⚙️</span><b>设置</b></button>
+		<button class="tab-btn" data-tab="tab-settings"><span>📊</span><b>遥测与设置</b></button>
 	</nav>
 
 	<script type="module" src="./app.js"></script>

@@ -33,6 +33,15 @@ import {
 	restoreDialogueMemory,
 	serializeDialogueMemory,
 } from "./core/dialogue-memory.js";
+import { detectCorridorLooming, reflexToUtterance } from "./core/fast-reflex.js";
+import {
+	buildTelemetryReport,
+	createTelemetryState,
+	recordArbiterOutcome,
+	recordChatTtft,
+	recordReflexSample,
+	recordVlmRtt,
+} from "./core/telemetry-stats.js";
 
 const STORAGE_KEY = "warnfirst_standalone_cfg_v1";
 const MEMORY_STORAGE_KEY = "warnfirst_dialogue_mem_v1";
@@ -80,6 +89,7 @@ const config = loadConfig();
 let arbiterState = createArbiterState();
 let dialogueMemory = restoreDialogueMemory(localStorage.getItem(MEMORY_STORAGE_KEY));
 let networkGuard = createNetworkGuard();
+let telemetry = createTelemetryState();
 let viewGuidance = null;
 let compassScanSession = null;
 let currentCompassHeading = null;
@@ -88,6 +98,7 @@ let scanInterruptedByHazard = false;
 let muted = false;
 let cameraStream = null;
 let hazardTimer = null;
+let reflexTimer = null;
 let hazardBusy = false;
 let drillTimers = [];
 let currentSpeakToken = 0;
@@ -100,11 +111,17 @@ let isListening = false;
 let activeNativeTtsFinish = null;
 let activeNativeTtsUid = "";
 let prevThumbLuma = null;
+let prevReflexLuma = null;
+let prevReflexAtMs = 0;
+let lastReflexAlertMs = 0;
 let lastHazardCheckMs = 0;
+let audioCtx = null;
 
 const CLEAR_HYSTERESIS_COUNT = 2;
 const STATIC_CHECK_INTERVAL_MS = 12000;
 const FRAME_DIFF_THRESHOLD = 4.5;
+const REFLEX_TICK_MS = 180;
+const REFLEX_COOLDOWN_MS = 4000;
 
 const COMPANION_SYSTEM_PROMPT = `你是「先声」，一位陪伴盲人朋友出行的贴身智能语音伙伴，说话像豆包一样自然、温暖、口语化、反应快。
 规则：
@@ -114,7 +131,6 @@ const COMPANION_SYSTEM_PROMPT = `你是「先声」，一位陪伴盲人朋友�
 4. 如果用户到了目标大致区域但画面里还没看到门牌或入口，请主动建议他点「转头确认」或慢慢向左右转一点镜头。
 5. 看不清或画面里没有就坦诚直说，绝不编造。`;
 
-/** Unified single-call prompt: checks both immediate hazard + detour guidance AND 2-8s dynamic risk forecast. */
 const COMBINED_SAFETY_FORECAST_PROMPT = `你是盲人用户的“眼睛”，负责即时避障与未来 2-8 秒动态风险预测。请结合连续两帧画面输出一个 JSON 对象（不要 Markdown）：
 {
   "hazard": {
@@ -138,6 +154,11 @@ const COMBINED_SAFETY_FORECAST_PROMPT = `你是盲人用户的“眼睛”，负
 const $ = (id) => document.getElementById(id);
 const statusDot = $("statusDot");
 const policyBadge = $("policyBadge");
+const btnBlindCanvas = $("btnBlindCanvas");
+const blindOverlay = $("blindOverlay");
+const btnExitBlind = $("btnExitBlind");
+const blindSurface = $("blindSurface");
+const blindLiveText = $("blindLiveText");
 const btnSos = $("btnSos");
 const btnMute = $("btnMute");
 const goalChip = $("goalChip");
@@ -160,10 +181,70 @@ const logList = $("logList");
 const btnResetMemory = $("btnResetMemory");
 const btnClearLog = $("btnClearLog");
 
+// WebAudio Accessibility Earcons (zero external audio files, instant tactile-acoustic cues)
+function playEarcon(type) {
+	if (muted) return;
+	try {
+		const Ctx = window.AudioContext || window.webkitAudioContext;
+		if (!Ctx) return;
+		if (!audioCtx) audioCtx = new Ctx();
+		if (audioCtx.state === "suspended") void audioCtx.resume();
+
+		const now = audioCtx.currentTime;
+		const tone = (freq, startOffset, duration, wave = "sine", gainPeak = 0.14) => {
+			const osc = audioCtx.createOscillator();
+			const gain = audioCtx.createGain();
+			osc.type = wave;
+			osc.frequency.setValueAtTime(freq, now + startOffset);
+			gain.gain.setValueAtTime(0.001, now + startOffset);
+			gain.gain.exponentialRampToValueAtTime(gainPeak, now + startOffset + 0.012);
+			gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + duration);
+			osc.connect(gain);
+			gain.connect(audioCtx.destination);
+			osc.start(now + startOffset);
+			osc.stop(now + startOffset + duration + 0.01);
+		};
+
+		if (type === "listen-on") {
+			tone(520, 0, 0.055, "sine", 0.12);
+			tone(780, 0.06, 0.07, "sine", 0.14);
+		} else if (type === "thinking") {
+			tone(440, 0, 0.05, "triangle", 0.1);
+		} else if (type === "scan-ok") {
+			tone(660, 0, 0.06, "sine", 0.13);
+			tone(880, 0.065, 0.09, "sine", 0.15);
+		} else if (type === "reflex-halt") {
+			tone(1040, 0, 0.08, "sawtooth", 0.22);
+			tone(1320, 0.09, 0.1, "sawtooth", 0.24);
+		}
+	} catch { /* ignore audio context restrictions */ }
+}
+
+function updateTelemetryUI() {
+	const r = buildTelemetryReport(telemetry);
+	$("teleTtft").textContent = r.streamingChatTtft.count > 0
+		? `P50 ${r.streamingChatTtft.p50Ms}ms / P95 ${r.streamingChatTtft.p95Ms}ms`
+		: "等待流式对话";
+	$("teleVlm").textContent = r.cloudVlmRtt.count > 0
+		? `P50 ${r.cloudVlmRtt.p50Ms}ms / P95 ${r.cloudVlmRtt.p95Ms}ms`
+		: "等待云端巡检";
+	$("teleReflex").textContent = r.fastReflexCompute.count > 0
+		? `${r.fastReflexCompute.p50Ms}ms · 急停${r.reflexTriggers}次`
+		: `0ms · 急停${r.reflexTriggers}次`;
+	$("teleArbiter").textContent = `${r.arbiter.totalDecisions}次 / 抢占${r.arbiter.preemptionRatePct}%`;
+}
+
+function setSpokenDisplay(kindLabel, kindClass, text) {
+	speechKindTag.textContent = kindLabel;
+	speechKindTag.className = kindClass;
+	speechText.textContent = text;
+	if (blindLiveText) blindLiveText.textContent = text;
+}
+
 function persistMemory() {
 	try {
 		localStorage.setItem(MEMORY_STORAGE_KEY, serializeDialogueMemory(dialogueMemory));
-	} catch { /* ignore storage quota */ }
+	} catch { /* ignore */ }
 	updateMemoryBar();
 }
 
@@ -236,7 +317,7 @@ window.onNativeTtsDone = (uid) => {
 function triggerHaptic(level) {
 	const bridge = androidTtsBridge();
 	if (bridge && typeof bridge.vibrate === "function") {
-		try { bridge.vibrate(level); return; } catch { /* fallback to web */ }
+		try { bridge.vibrate(level); return; } catch { /* fallback */ }
 	}
 	if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
 		if (level === "halt") navigator.vibrate([220, 90, 260]);
@@ -251,7 +332,7 @@ function scheduleHandsFreeListen() {
 		if (handsFreeMode && !arbiterState.speaking && !isListening) {
 			startListeningOnce();
 		}
-	}, 350);
+	}, 320);
 }
 
 function playSpeech(text, rate, onComplete) {
@@ -303,6 +384,34 @@ function playSpeech(text, rate, onComplete) {
 	window.speechSynthesis.speak(msg);
 }
 
+function afterChannelFreed(lastUtterance) {
+	arbiterState = markFinished(arbiterState);
+	const policy = activePolicyEntry().policy;
+	const next = takeNextBatch(arbiterState, Date.now(), Boolean(policy.mergeSafetyFlood));
+	arbiterState = next.nextState;
+	updateHeader();
+	if (next.head) {
+		const mergedTag = next.merged.length > 0 ? ` (合并${next.merged.length + 1}条)` : "";
+		addLog(`续播队列 [${next.head.kind}]${mergedTag}：${[next.head, ...next.merged].map(spokenText).join("，")}`, next.head.kind);
+		speakUtterance(next.head, next.merged);
+	} else if (scanInterruptedByHazard && viewGuidance && viewGuidance.phase === "arrived-scan") {
+		scanInterruptedByHazard = false;
+		const resumed = resumeScanAfterHazard(viewGuidance, Date.now());
+		viewGuidance = resumed.nextState;
+		submitCandidate(resumed.utterance);
+	} else if (preemptedTaskNeedsCue && lastUtterance && lastUtterance.kind === "safety") {
+		preemptedTaskNeedsCue = false;
+		const cueText = "已停下，可问我怎么走";
+		setSpokenDisplay("引导", "tag", cueText);
+		addLog(`自然过渡提示：${cueText}`);
+		playSpeech(cueText, 1.0, () => {
+			scheduleHandsFreeListen();
+		});
+	} else {
+		scheduleHandsFreeListen();
+	}
+}
+
 function speakUtterance(utterance, merged = []) {
 	const parts = [utterance, ...merged].map((u) => spokenText(u));
 	const text = parts.join("，");
@@ -314,56 +423,31 @@ function speakUtterance(utterance, merged = []) {
 	}
 	updateHeader();
 
-	// Truthful Spoken Memory: record ONLY what the blind user actually hears!
 	dialogueMemory = recordSpokenToUser(dialogueMemory, utterance.kind, text, nowMs);
 	persistMemory();
 
 	const kindLabels = { safety: "安全预警", clarify: "视角引导", task: "出行伙伴", ambient: "环境" };
-	speechKindTag.textContent =
-		utterance.kind === "safety" && utterance.severity === "caution"
+	const label = utterance.source === "fast-reflex"
+		? "30ms快反射"
+		: utterance.kind === "safety" && utterance.severity === "caution"
 			? "前瞻留意"
 			: (kindLabels[utterance.kind] || utterance.kind);
-	speechKindTag.className = `tag ${utterance.kind}`;
-	speechText.textContent = text;
+	setSpokenDisplay(label, `tag ${utterance.kind}`, text);
+
 	if (utterance.kind === "safety") {
 		showBanner(text);
+		if (utterance.source === "fast-reflex") playEarcon("reflex-halt");
 		triggerHaptic(utterance.severity === "caution" ? "caution" : "halt");
 	}
 
-	playSpeech(text, utterance.kind === "safety" ? 1.15 : 1.0, () => {
-		arbiterState = markFinished(arbiterState);
-		const policy = activePolicyEntry().policy;
-		const next = takeNextBatch(arbiterState, Date.now(), Boolean(policy.mergeSafetyFlood));
-		arbiterState = next.nextState;
-		updateHeader();
-		if (next.head) {
-			const mergedTag = next.merged.length > 0 ? ` (合并${next.merged.length + 1}条)` : "";
-			addLog(`续播队列 [${next.head.kind}]${mergedTag}：${[next.head, ...next.merged].map(spokenText).join("，")}`, next.head.kind);
-			speakUtterance(next.head, next.merged);
-		} else if (scanInterruptedByHazard && viewGuidance && viewGuidance.phase === "arrived-scan") {
-			scanInterruptedByHazard = false;
-			const resumed = resumeScanAfterHazard(viewGuidance, Date.now());
-			viewGuidance = resumed.nextState;
-			submitCandidate(resumed.utterance);
-		} else if (preemptedTaskNeedsCue && utterance.kind === "safety") {
-			preemptedTaskNeedsCue = false;
-			const cueText = "已停下，可问我怎么走";
-			speechKindTag.textContent = "引导";
-			speechKindTag.className = "tag";
-			speechText.textContent = cueText;
-			addLog(`自然过渡提示：${cueText}`);
-			playSpeech(cueText, 1.0, () => {
-				scheduleHandsFreeListen();
-			});
-		} else {
-			scheduleHandsFreeListen();
-		}
+	playSpeech(text, utterance.kind === "safety" ? 1.16 : 1.02, () => {
+		afterChannelFreed(utterance);
 	});
 }
 
 function submitCandidate(candidate) {
 	if (!shouldAllowByMode(candidate, config.travelMode)) {
-		addLog(`MODE-SKIP [${candidate.kind}] 当前「${config.travelMode}」模式已过滤 · ${spokenText(candidate)}`, "drop");
+		addLog(`MODE-SKIP [${candidate.kind}] 当前模式过滤 · ${spokenText(candidate)}`, "drop");
 		return;
 	}
 
@@ -371,6 +455,8 @@ function submitCandidate(candidate) {
 	const policy = activePolicyEntry().policy;
 	const decision = decideUtterance(candidate, { ...arbiterState, userSpeaking: isListening }, nowMs, policy);
 	arbiterState = decision.nextState;
+	telemetry = recordArbiterOutcome(telemetry, decision.action);
+	updateTelemetryUI();
 
 	if (decision.action === "replace" && candidate.kind === "safety" && decision.preemptedId) {
 		if (viewGuidance && viewGuidance.phase === "arrived-scan") {
@@ -401,7 +487,7 @@ function submitCandidate(candidate) {
 	}
 }
 
-// Compass / Gyroscope listener for real-time blind camera-turn feedback
+// Compass / Gyroscope listener
 window.addEventListener("deviceorientation", (event) => {
 	const alpha = typeof event.webkitCompassHeading === "number"
 		? event.webkitCompassHeading
@@ -413,6 +499,7 @@ window.addEventListener("deviceorientation", (event) => {
 		const progress = updateCompassScan(compassScanSession, alpha);
 		if (progress.status === "reached") {
 			compassScanSession = null;
+			playEarcon("scan-ok");
 			triggerHaptic("tap");
 			addLog(`🧭 罗盘检测已转到位 (${progress.turnedDeg}°)，自动抓拍确认目标`);
 			void verifyScannedTarget();
@@ -442,6 +529,7 @@ async function verifyScannedTarget() {
 		const match = raw.match(/\{[\s\S]*\}/);
 		const parsed = JSON.parse(match ? match[0] : raw);
 		if (parsed.found) {
+			playEarcon("scan-ok");
 			const done = confirmTargetFound(viewGuidance, parsed.directionHint || "就在正前方", Date.now());
 			viewGuidance = done.nextState;
 			submitCandidate(done.utterance);
@@ -466,15 +554,71 @@ function triggerNextActiveScan() {
 		const dir = viewGuidance.lastInstruction === "turn-left" ? "left" : viewGuidance.lastInstruction === "turn-right" ? "right" : null;
 		if (dir) {
 			compassScanSession = startCompassScan(dir, currentCompassHeading, 25, 65);
-			addLog(`🧭 已开启罗盘转角追踪（目标方向：${dir === "right" ? "右转" : "左转"} ≥25° 自动抓拍）`);
+			addLog(`🧭 罗盘转角追踪启动（${dir === "right" ? "右转" : "左转"} ≥25° 自动抓拍）`);
 		}
 	}
 }
 
-// Camera & Local Zero-Latency Safety Guard
+// 30ms Fast Reflex Loop (180ms cadence, 64x48 corridor looming TTC, zero network!)
+function sampleLumaGrid(w, h) {
+	if (!cameraStream || !cameraVideo.videoWidth) return null;
+	captureCanvas.width = w;
+	captureCanvas.height = h;
+	const ctx = captureCanvas.getContext("2d", { willReadFrequently: true });
+	ctx.drawImage(cameraVideo, 0, 0, w, h);
+	const pixels = ctx.getImageData(0, 0, w, h).data;
+	const luma = new Uint8Array(w * h);
+	for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+		luma[i] = (pixels[p] * 77 + pixels[p + 1] * 150 + pixels[p + 2] * 29) >> 8;
+	}
+	return luma;
+}
+
+function runFastReflexTick() {
+	if (!cameraStream || !cameraVideo.videoWidth) return;
+	const now = Date.now();
+	const t0 = performance.now();
+	const curr = sampleLumaGrid(64, 48);
+	if (!curr) return;
+
+	if (prevReflexLuma && prevReflexAtMs > 0) {
+		const dtMs = now - prevReflexAtMs;
+		const res = detectCorridorLooming(prevReflexLuma, curr, 64, 48, dtMs);
+		const elapsed = performance.now() - t0;
+		const fire = res.triggered && (now - lastReflexAlertMs >= REFLEX_COOLDOWN_MS);
+		telemetry = recordReflexSample(telemetry, elapsed, fire);
+		if (fire) {
+			lastReflexAlertMs = now;
+			updateTelemetryUI();
+			addLog(`⚡ [30ms快反射] TTC=${res.ttcSec}s 膨胀率=${res.expansionRatePerSec}/s 耗时=${elapsed.toFixed(1)}ms`, "safety");
+			const u = reflexToUtterance(res, now);
+			if (u) submitCandidate(u);
+		}
+	}
+	prevReflexLuma = curr;
+	prevReflexAtMs = now;
+}
+
+function startFastReflexLoop() {
+	stopFastReflexLoop();
+	prevReflexLuma = null;
+	prevReflexAtMs = 0;
+	reflexTimer = setInterval(runFastReflexTick, REFLEX_TICK_MS);
+}
+
+function stopFastReflexLoop() {
+	if (reflexTimer) {
+		clearInterval(reflexTimer);
+		reflexTimer = null;
+	}
+	prevReflexLuma = null;
+}
+
+// Camera
 async function toggleCamera() {
 	if (cameraStream) {
 		stopHazardLoop();
+		stopFastReflexLoop();
 		cameraStream.getTracks().forEach((t) => t.stop());
 		cameraStream = null;
 		cameraVideo.srcObject = null;
@@ -482,7 +626,7 @@ async function toggleCamera() {
 		btnCamera.textContent = "开启摄像头";
 		btnHazardLoop.disabled = true;
 		statusDot.className = "dot";
-		addLog("摄像头已关闭");
+		addLog("摄像头与快反射层已关闭");
 		return;
 	}
 	try {
@@ -495,7 +639,8 @@ async function toggleCamera() {
 		btnCamera.textContent = "关闭摄像头";
 		btnHazardLoop.disabled = false;
 		statusDot.className = "dot online";
-		addLog("后置摄像头已开启（8大端侧引擎在线）");
+		startFastReflexLoop();
+		addLog("摄像头已开启 · 端侧 30ms 几何 TTC 快反射已激活");
 		if (config.apiKey.trim() && !hazardTimer) {
 			toggleHazardLoop();
 		}
@@ -516,19 +661,9 @@ function captureFrameBase64() {
 }
 
 function inspectLocalFrameAndDiff() {
-	if (!cameraStream || !cameraVideo.videoWidth) return { diff: 999, health: null };
-	const w = 32;
-	const h = 24;
-	captureCanvas.width = w;
-	captureCanvas.height = h;
-	const ctx = captureCanvas.getContext("2d", { willReadFrequently: true });
-	ctx.drawImage(cameraVideo, 0, 0, w, h);
-	const pixels = ctx.getImageData(0, 0, w, h).data;
-	const luma = new Uint8Array(w * h);
-	for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
-		luma[i] = (pixels[p] * 77 + pixels[p + 1] * 150 + pixels[p + 2] * 29) >> 8;
-	}
-	const health = assessFrameHealth(luma, w, h);
+	const luma = sampleLumaGrid(32, 24);
+	if (!luma) return { diff: 999, health: null };
+	const health = assessFrameHealth(luma, 32, 24);
 	if (!prevThumbLuma) {
 		prevThumbLuma = luma;
 		return { diff: 999, health };
@@ -541,8 +676,9 @@ function inspectLocalFrameAndDiff() {
 
 async function callQwenVision(promptText, base64Frames) {
 	if (!config.apiKey.trim()) {
-		throw new Error("请先在「设置」页填写 Qwen API Key");
+		throw new Error("请先在「遥测与设置」页填写 API Key");
 	}
+	const t0 = performance.now();
 	const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
 	const content = [{ type: "text", text: promptText }];
 	const frames = Array.isArray(base64Frames) ? base64Frames : (base64Frames ? [base64Frames] : []);
@@ -567,6 +703,8 @@ async function callQwenVision(promptText, base64Frames) {
 	if (!resp.ok) {
 		throw new Error(data?.error?.message || `HTTP ${resp.status}`);
 	}
+	telemetry = recordVlmRtt(telemetry, performance.now() - t0);
+	updateTelemetryUI();
 	return data?.choices?.[0]?.message?.content || "";
 }
 
@@ -575,7 +713,6 @@ async function runHazardOnce() {
 	const now = Date.now();
 	const { diff, health } = inspectLocalFrameAndDiff();
 
-	// Zero-latency local safety guard: covered/dark/blurry lens warns in <1ms without waiting for network!
 	if (health && health.status !== "ok") {
 		const localAlert = frameHealthToUtterance(health, now);
 		if (localAlert) submitCandidate(localAlert);
@@ -594,11 +731,10 @@ async function runHazardOnce() {
 		const frame2 = captureFrameBase64();
 		const frames = frame2 ? [frame1, frame2] : [frame1];
 		const goalHint = dialogueMemory.activeGoal
-			? `\n（用户当前正在前往「${dialogueMemory.activeGoal}」，若发现障碍物请在 guidance 中直接给绕行方向。）`
+			? `\n（用户正在前往「${dialogueMemory.activeGoal}」，若发现障碍物请在 guidance 中直接给绕行方向。）`
 			: "";
 		const raw = await callQwenVision(COMBINED_SAFETY_FORECAST_PROMPT + goalHint, frames);
 
-		// Cloud succeeded: clear network circuit breaker if it was tripped.
 		const rec = recordCloudSuccess(networkGuard, Date.now());
 		networkGuard = rec.nextState;
 		if (rec.utterance) submitCandidate(rec.utterance);
@@ -635,7 +771,7 @@ async function runHazardOnce() {
 			if (consecutiveClearCount >= CLEAR_HYSTERESIS_COUNT) {
 				lastActiveHazardText = "";
 			}
-			addLog(`安全+风险预测：前方畅通 (clear ×${consecutiveClearCount})`);
+			addLog(`云端皮层：前方畅通 (clear ×${consecutiveClearCount})`);
 		}
 	} catch (err) {
 		addLog(`巡检请求异常：${err.message}`, "drop");
@@ -652,31 +788,37 @@ function stopHazardLoop() {
 		clearInterval(hazardTimer);
 		hazardTimer = null;
 	}
-	btnHazardLoop.textContent = "开启安全+预测巡检";
+	btnHazardLoop.textContent = "开启双层安全巡检";
 	btnHazardLoop.className = "btn-secondary";
 }
 
 function toggleHazardLoop() {
 	if (hazardTimer) {
 		stopHazardLoop();
-		addLog("已停止定时安全与风险预测巡检");
+		addLog("已停止云端皮层巡检");
 		return;
 	}
 	if (!config.apiKey.trim()) {
-		addLog("请先在「设置」页填写 API Key 再开启巡检", "drop");
+		addLog("请先在「遥测与设置」页填写 API Key", "drop");
 		return;
 	}
 	const sec = Math.max(2, Number(config.intervalSec) || 4);
-	btnHazardLoop.textContent = `巡检中 (${sec}s)`;
+	btnHazardLoop.textContent = `双层巡检中 (${sec}s)`;
 	btnHazardLoop.className = "btn-danger";
-	addLog(`开启双帧安全+风险预测巡检，每 ${sec} 秒一次`);
+	addLog(`开启双层巡检（30ms本地快反射 + ${sec}s云端风险预测）`);
 	void runHazardOnce();
 	hazardTimer = setInterval(runHazardOnce, sec * 1000);
 }
 
-async function callQwenChat(userText, base64Jpeg) {
+/**
+ * SSE Sentence-Chunk Streaming Chat:
+ * Speaks the very first clause (~0.5s TTFT) via QUEUE_FLUSH and queues subsequent clauses
+ * via QUEUE_ADD, delivering Doubao-like zero-wait full-duplex conversation!
+ * Automatically falls back to non-streaming JSON if the endpoint does not return text/event-stream.
+ */
+async function streamOrFetchQwenChat(userText, base64Jpeg, memSnapshot, onFirstClause, onMoreClause) {
 	if (!config.apiKey.trim()) {
-		throw new Error("请先在「设置」页填写 Qwen API Key");
+		throw new Error("请先在「遥测与设置」页填写 API Key");
 	}
 	const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
 	const extraCtx = [
@@ -684,14 +826,14 @@ async function callQwenChat(userText, base64Jpeg) {
 		base64Jpeg ? "" : "[注意：当前未开启摄像头，看不到实时画面，如用户问眼前情况请温和提醒他先开摄像头。]",
 	].filter(Boolean).join("\n");
 
-	// Build structured multi-turn messages from Three-Tier DialogueMemory (before appending current user turn)
-	const historyMsgs = buildPromptMessages(dialogueMemory, COMPANION_SYSTEM_PROMPT, extraCtx);
+	const historyMsgs = buildPromptMessages(memSnapshot, COMPANION_SYSTEM_PROMPT, extraCtx);
 	const userContent = [{ type: "text", text: userText }];
 	if (base64Jpeg) {
 		userContent.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64Jpeg}` } });
 	}
 	const messages = [...historyMsgs, { role: "user", content: userContent }];
 
+	const t0 = performance.now();
 	const resp = await fetch(url, {
 		method: "POST",
 		headers: {
@@ -703,17 +845,84 @@ async function callQwenChat(userText, base64Jpeg) {
 			messages,
 			temperature: 0.4,
 			max_tokens: 220,
+			stream: true,
 		}),
-		signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
+		signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(14000) : undefined,
 	});
-	const data = await resp.json().catch(() => ({}));
+
 	if (!resp.ok) {
-		throw new Error(data?.error?.message || `HTTP ${resp.status}`);
+		const errData = await resp.json().catch(() => ({}));
+		throw new Error(errData?.error?.message || `HTTP ${resp.status}`);
 	}
-	return (data?.choices?.[0]?.message?.content || "").trim();
+
+	const ctype = resp.headers.get("content-type") || "";
+	if (!ctype.includes("text/event-stream") || !resp.body) {
+		const data = await resp.json().catch(() => ({}));
+		telemetry = recordChatTtft(telemetry, performance.now() - t0);
+		updateTelemetryUI();
+		const full = (data?.choices?.[0]?.message?.content || "").trim();
+		if (full) onFirstClause(full, true);
+		return full;
+	}
+
+	const reader = resp.body.getReader();
+	const decoder = new TextDecoder("utf-8");
+	let sseBuf = "";
+	let pendingClause = "";
+	let fullReply = "";
+	let firstEmitted = false;
+
+	const flushClause = (clause, isFinal = false) => {
+		const clean = clause.trim();
+		if (!clean) return;
+		if (!firstEmitted) {
+			firstEmitted = true;
+			telemetry = recordChatTtft(telemetry, performance.now() - t0);
+			updateTelemetryUI();
+			onFirstClause(clean, isFinal);
+		} else {
+			onMoreClause(clean, isFinal);
+		}
+	};
+
+	while (true) {
+		const { value, done } = await reader.read();
+		if (done) break;
+		sseBuf += decoder.decode(value, { stream: true });
+		const lines = sseBuf.split("\n");
+		sseBuf = lines.pop() || "";
+		for (const rawLine of lines) {
+			const line = rawLine.trim();
+			if (!line.startsWith("data:")) continue;
+			const payload = line.slice(5).trim();
+			if (!payload || payload === "[DONE]") continue;
+			try {
+				const chunk = JSON.parse(payload);
+				const delta = chunk?.choices?.[0]?.delta?.content || "";
+				if (!delta) continue;
+				fullReply += delta;
+				pendingClause += delta;
+
+				const punctMatch = pendingClause.match(/^([\s\S]{5,}?[，,。！？!？；;])([\s\S]*)$/);
+				if (punctMatch) {
+					const head = punctMatch[1];
+					pendingClause = punctMatch[2] || "";
+					flushClause(head, false);
+				}
+			} catch { /* ignore malformed SSE line */ }
+		}
+	}
+
+	if (pendingClause.trim()) {
+		flushClause(pendingClause, true);
+	} else if (firstEmitted) {
+		onMoreClause("", true);
+	}
+	return fullReply.trim();
 }
 
 function triggerEmergencySos() {
+	playEarcon("reflex-halt");
 	triggerHaptic("halt");
 	const emit = (locHint = "") => {
 		submitCandidate(buildSosUtterance(Date.now(), locHint));
@@ -734,63 +943,163 @@ async function handleUserAsk(overrideText = "") {
 	if (!q) return;
 	if (!overrideText) askInput.value = "";
 
-	// Voice SOS check: highest priority zero-network emergency broadcast!
 	if (isSosTrigger(q)) {
 		addLog(`🆘 触发语音紧急求助：${q}`, "safety");
 		triggerEmergencySos();
 		return;
 	}
 
+	playEarcon("thinking");
 	const askStartedAtMs = Date.now();
-	// Record user turn & update pinned Goal/Watch immediately in Tier-1/Tier-2 memory
+	const memBeforeCurrent = dialogueMemory;
 	dialogueMemory = recordUserUtterance(dialogueMemory, q, askStartedAtMs);
 	persistMemory();
 
 	const b64 = captureFrameBase64();
 	addLog(`我说：${q}`);
-	try {
-		// Note: `recordUserUtterance` already put `q` at the tail of `dialogueMemory.entries`;
-		// pass a view without the tail entry to `callQwenChat` so `q` + image isn't duplicated.
-		const memBeforeCurrent = { ...dialogueMemory, entries: dialogueMemory.entries.slice(0, -1) };
-		const prevMem = dialogueMemory;
-		dialogueMemory = memBeforeCurrent;
-		let answer = "";
-		try {
-			answer = await callQwenChat(q, b64);
-		} finally {
-			dialogueMemory = prevMem;
-		}
 
-		// Stale answer protection: if a "halt" danger happened while waiting, discard & DO NOT pollute spoken memory!
-		if (lastHaltAtMs > askStartedAtMs) {
-			addLog(`DROP [task] 丢弃危险发生前的过时回答（未写入已播记忆）`, "drop");
-			return;
+	const bridge = androidTtsBridge();
+	const canNativeChunkStream = Boolean(bridge && typeof bridge.speakChunk === "function" && !arbiterState.speaking);
+
+	if (!canNativeChunkStream) {
+		// Standard path (web browser or channel currently busy -> arbitrate whole reply cleanly)
+		try {
+			let full = "";
+			await streamOrFetchQwenChat(q, b64, memBeforeCurrent, (c) => { full += c; }, (c) => { full += c; });
+			if (lastHaltAtMs > askStartedAtMs) {
+				addLog(`DROP [task] 丢弃危险发生前的过时回答`, "drop");
+				return;
+			}
+			submitCandidate({
+				id: `req-${Date.now()}`,
+				kind: "task",
+				text: full.trim() || "我没太看清，能把镜头稍微挪一下吗？",
+				createdAtMs: Date.now(),
+				ttlMs: 18000,
+				source: "request",
+			});
+		} catch (err) {
+			addLog(`对话失败：${err.message}`, "drop");
+			scheduleHandsFreeListen();
 		}
-		submitCandidate({
-			id: `req-${Date.now()}`,
-			kind: "task",
-			text: answer || "我没太看清，能把镜头稍微挪一下吗？",
-			createdAtMs: Date.now(),
-			ttlMs: 18000,
-			source: "request",
-		});
+		return;
+	}
+
+	// Native Android Streaming Sentence-Chunk TTS Path (~0.5s TTFT!)
+	let streamToken = 0;
+	let streamAborted = false;
+	let accumulatedSpoken = "";
+	let chunkSeq = 0;
+
+	try {
+		const full = await streamOrFetchQwenChat(
+			q,
+			b64,
+			memBeforeCurrent,
+			(firstClause, isFinal) => {
+				if (lastHaltAtMs > askStartedAtMs) {
+					streamAborted = true;
+					addLog(`DROP [task] 流式首句到达前已发生危险，放弃播报`, "drop");
+					return;
+				}
+				const headUtterance = {
+					id: `req-stream-${Date.now()}`,
+					kind: "task",
+					text: firstClause,
+					createdAtMs: Date.now(),
+					ttlMs: 20000,
+					source: "request",
+				};
+				const decision = decideUtterance(headUtterance, { ...arbiterState, userSpeaking: isListening }, Date.now(), activePolicyEntry().policy);
+				arbiterState = decision.nextState;
+				telemetry = recordArbiterOutcome(telemetry, decision.action);
+				updateTelemetryUI();
+
+				if (decision.action !== "speak" && decision.action !== "replace") {
+					streamAborted = true;
+					return;
+				}
+				arbiterState = markSpoken(arbiterState, headUtterance, Date.now());
+				updateHeader();
+
+				streamToken = ++currentSpeakToken;
+				accumulatedSpoken = firstClause;
+				setSpokenDisplay("流式伙伴", "tag task", accumulatedSpoken);
+				addLog(`⚡ STREAM-SPEAK [TTFT首句]：${firstClause}`, "task");
+
+				if (isListening && typeof bridge.stopListening === "function") {
+					try { bridge.stopListening(); } catch { /* ignore */ }
+					setListeningUI(false, "🔊 流式回答中…");
+				}
+				const uid = `wf_${streamToken}_${++chunkSeq}`;
+				if (isFinal) {
+					activeNativeTtsUid = uid;
+					activeNativeTtsFinish = () => {
+						dialogueMemory = recordSpokenToUser(dialogueMemory, "task", accumulatedSpoken, Date.now());
+						persistMemory();
+						afterChannelFreed(headUtterance);
+					};
+				}
+				if (!muted) bridge.speakChunk(firstClause, 1.03, uid, true);
+			},
+			(nextClause, isFinal) => {
+				if (streamAborted || streamToken !== currentSpeakToken) return;
+				if (lastHaltAtMs > askStartedAtMs) {
+					streamAborted = true;
+					return;
+				}
+				if (nextClause) {
+					accumulatedSpoken += nextClause;
+					setSpokenDisplay("流式伙伴", "tag task", accumulatedSpoken);
+				}
+				const uid = `wf_${streamToken}_${++chunkSeq}`;
+				if (isFinal) {
+					activeNativeTtsUid = uid;
+					activeNativeTtsFinish = () => {
+						dialogueMemory = recordSpokenToUser(dialogueMemory, "task", accumulatedSpoken, Date.now());
+						persistMemory();
+						afterChannelFreed({ id: `req-stream-end`, kind: "task", text: accumulatedSpoken, createdAtMs: Date.now(), ttlMs: 1000, source: "request" });
+					};
+					setTimeout(() => {
+						if (streamToken === currentSpeakToken && activeNativeTtsFinish) {
+							const cb = activeNativeTtsFinish;
+							activeNativeTtsFinish = null;
+							cb();
+						}
+					}, Math.max(4500, 1500 + accumulatedSpoken.length * 280));
+				}
+				if (!muted && (nextClause || isFinal)) {
+					bridge.speakChunk(nextClause || " ", 1.03, uid, false);
+				}
+			},
+		);
+
+		if (!accumulatedSpoken && !streamAborted && full) {
+			submitCandidate({
+				id: `req-${Date.now()}`,
+				kind: "task",
+				text: full,
+				createdAtMs: Date.now(),
+				ttlMs: 18000,
+				source: "request",
+			});
+		}
 	} catch (err) {
-		addLog(`对话失败：${err.message}`, "drop");
-		if (handsFreeMode) {
-			setTimeout(() => { if (handsFreeMode && !isListening) startListeningOnce(); }, 1500);
-		}
+		addLog(`流式对话失败：${err.message}`, "drop");
+		scheduleHandsFreeListen();
 	}
 }
 
 function setListeningUI(active, label = "") {
 	isListening = active;
 	btnVoiceAsk.textContent = active ? "⏺" : "🎤";
+	if (active && blindLiveText) blindLiveText.textContent = "正在听您说话，请讲…";
 	if (handsFreeMode) {
 		btnVoiceCall.classList.add("active");
-		btnVoiceCall.textContent = active ? "🎙️ 正在听你说话…（点此结束）" : (label || "🎙️ 对话中…（点此结束）");
+		btnVoiceCall.textContent = active ? "🎙️ 正在听你说话…（点此结束）" : (label || "🎙️ 流式对话中…（点此结束）");
 	} else {
 		btnVoiceCall.classList.remove("active");
-		btnVoiceCall.textContent = "🎙️ 开始连续语音对话（像豆包一样聊）";
+		btnVoiceCall.textContent = "🎙️ 连续流式语音对话（首句秒回）";
 	}
 }
 
@@ -800,7 +1109,7 @@ window.onNativeSpeechState = (state) => {
 };
 
 window.onNativeSpeechResult = (text) => {
-	setListeningUI(false, "💭 正在回答…（点此结束）");
+	setListeningUI(false, "💭 流式生成中…（点此结束）");
 	const clean = (text || "").trim();
 	if (clean) {
 		void handleUserAsk(clean);
@@ -823,6 +1132,7 @@ window.onNativeSpeechError = (err) => {
 function startListeningOnce() {
 	if (isListening) return;
 	stopNativeOrWebTts();
+	playEarcon("listen-on");
 	triggerHaptic("tap");
 	const bridge = androidTtsBridge();
 	if (bridge && typeof bridge.startListening === "function") {
@@ -857,7 +1167,7 @@ function startListeningOnce() {
 function toggleVoiceCall() {
 	handsFreeMode = !handsFreeMode;
 	if (handsFreeMode) {
-		addLog("🎙️ 已开启连续语音对话模式（说完自动续听）");
+		addLog("🎙️ 已开启连续流式语音对话模式");
 		startListeningOnce();
 	} else {
 		const bridge = androidTtsBridge();
@@ -874,7 +1184,70 @@ function handleReadText() {
 	void handleUserAsk("请帮我念一下眼前画面里最重要的文字、门牌或标识，如果没有文字就直说没有。");
 }
 
-// Offline Drills covering all 8 core engines
+// Blind-First Full-Screen Gesture Canvas
+function initBlindGestureCanvas() {
+	let touchStartX = 0;
+	let touchStartY = 0;
+	let longPressTimer = null;
+	let longPressFired = false;
+	let lastTapMs = 0;
+	let singleTapTimer = null;
+
+	btnBlindCanvas.addEventListener("click", () => {
+		blindOverlay.classList.remove("hidden");
+		triggerHaptic("tap");
+		playEarcon("scan-ok");
+		if (!cameraStream) void toggleCamera();
+		setSpokenDisplay("盲操就绪", "tag task", "全屏盲操已开启，单击任意处说话，双击读文字，长按求助");
+		playSpeech("全屏盲操已开启，轻点屏幕说话，双击读文字，长按求助", 1.05, () => {});
+	});
+
+	btnExitBlind.addEventListener("click", () => {
+		blindOverlay.classList.add("hidden");
+		triggerHaptic("tap");
+	});
+
+	blindSurface.addEventListener("pointerdown", (e) => {
+		touchStartX = e.clientX;
+		touchStartY = e.clientY;
+		longPressFired = false;
+		clearTimeout(longPressTimer);
+		longPressTimer = setTimeout(() => {
+			longPressFired = true;
+			addLog("🆘 盲操长按触发紧急求助！", "safety");
+			triggerEmergencySos();
+		}, 1150);
+	});
+
+	blindSurface.addEventListener("pointerup", (e) => {
+		clearTimeout(longPressTimer);
+		if (longPressFired) return;
+
+		const dx = e.clientX - touchStartX;
+		const dy = e.clientY - touchStartY;
+		if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy)) {
+			triggerHaptic("tap");
+			triggerNextActiveScan();
+			return;
+		}
+
+		const now = Date.now();
+		if (now - lastTapMs < 320) {
+			clearTimeout(singleTapTimer);
+			lastTapMs = 0;
+			handleReadText();
+		} else {
+			lastTapMs = now;
+			singleTapTimer = setTimeout(() => {
+				startListeningOnce();
+			}, 330);
+		}
+	});
+
+	blindSurface.addEventListener("pointercancel", () => clearTimeout(longPressTimer));
+}
+
+// Offline Drills covering all 10 engines
 function stopAllPlayback() {
 	drillTimers.forEach(clearTimeout);
 	drillTimers = [];
@@ -884,10 +1257,33 @@ function stopAllPlayback() {
 	lastActiveHazardText = "";
 	preemptedTaskNeedsCue = false;
 	scanInterruptedByHazard = false;
-	speechKindTag.textContent = "待机";
-	speechKindTag.className = "tag";
-	speechText.textContent = "已停止播报并清空队列";
+	setSpokenDisplay("待机", "tag", "已停止播报并清空队列");
 	updateHeader();
+}
+
+function drillReflex() {
+	stopAllPlayback();
+	addLog("▶ 演练：端侧 30ms 几何光流膨胀 TTC 快反射（合成逼近障碍帧）");
+	const w = 64;
+	const h = 48;
+	const mkBlob = (r) => {
+		const buf = new Uint8Array(w * h);
+		for (let y = 0; y < h; y++) {
+			for (let x = 0; x < w; x++) {
+				const d2 = (x - 32) * (x - 32) + (y - 29) * (y - 29);
+				buf[y * w + x] = 30 + Math.round(200 * Math.exp(-d2 / (2 * r * r)));
+			}
+		}
+		return buf;
+	};
+	const t0 = performance.now();
+	const res = detectCorridorLooming(mkBlob(8), mkBlob(11), w, h, 200);
+	const elapsed = performance.now() - t0;
+	telemetry = recordReflexSample(telemetry, elapsed, res.triggered);
+	updateTelemetryUI();
+	addLog(`⚡ 几何计算完成：TTC=${res.ttcSec}s · 端侧耗时=${elapsed.toFixed(2)}ms（0网络依赖）`, "safety");
+	const u = reflexToUtterance(res, Date.now());
+	if (u) submitCandidate(u);
 }
 
 function drillPreempt() {
@@ -1005,13 +1401,14 @@ function drillFlood() {
 	});
 }
 
-// Tabs, Mode Pills & Settings
+// Tabs, Mode Pills, Telemetry Export & Settings
 document.querySelectorAll(".tab-btn").forEach((btn) => {
 	btn.addEventListener("click", () => {
 		document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
 		document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
 		btn.classList.add("active");
 		$(btn.dataset.tab).classList.add("active");
+		if (btn.dataset.tab === "tab-settings") updateTelemetryUI();
 	});
 });
 
@@ -1024,6 +1421,18 @@ document.querySelectorAll(".pill-btn").forEach((pill) => {
 		updateHeader();
 		addLog(`切换出行模式：${pill.textContent}`);
 	});
+});
+
+$("btnExportTelemetry").addEventListener("click", async () => {
+	const reportJson = JSON.stringify(buildTelemetryReport(telemetry), null, 2);
+	try {
+		await navigator.clipboard.writeText(reportJson);
+		$("teleExportHint").textContent = "已复制真机遥测 JSON 到剪贴板！";
+	} catch {
+		$("teleExportHint").textContent = "已输出到日志面板！";
+		addLog(`遥测报告：${reportJson}`);
+	}
+	setTimeout(() => { $("teleExportHint").textContent = ""; }, 2500);
 });
 
 $("cfgBaseUrl").value = config.baseUrl;
@@ -1059,7 +1468,7 @@ btnSos.addEventListener("click", () => {
 
 btnMute.addEventListener("click", () => {
 	muted = !muted;
-	btnMute.textContent = muted ? "🔇 已静音" : "🔊 语音开";
+	btnMute.textContent = muted ? "🔇" : "🔊";
 	if (muted) stopNativeOrWebTts();
 });
 
@@ -1085,6 +1494,7 @@ askInput.addEventListener("keydown", (e) => { if (e.key === "Enter") void handle
 btnVoiceAsk.addEventListener("click", startListeningOnce);
 btnClearLog.addEventListener("click", () => { logList.innerHTML = ""; });
 
+$("btnDrillReflex").addEventListener("click", drillReflex);
 $("btnDrillPreempt").addEventListener("click", drillPreempt);
 $("btnDrillForecast").addEventListener("click", drillForecast);
 $("btnDrillScan").addEventListener("click", drillScan);
@@ -1092,9 +1502,11 @@ $("btnDrillLocalGuard").addEventListener("click", drillLocalGuard);
 $("btnDrillFlood").addEventListener("click", drillFlood);
 $("btnDrillStop").addEventListener("click", stopAllPlayback);
 
+initBlindGestureCanvas();
 updateHeader();
 updateMemoryBar();
-addLog("先声 Warnfirst v1.2 独立端侧系统已就绪（8大引擎在线）");
+updateTelemetryUI();
+addLog("先声 Warnfirst v2.0 双层反射+流式全双工系统已就绪");
 
 if ("serviceWorker" in navigator) {
 	navigator.serviceWorker.register("./sw.js").catch(() => {});
