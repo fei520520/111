@@ -150,6 +150,7 @@ jobs:
                       }
                   });
                   if (getBridge() != null && getBridge().getWebView() != null) {
+                      getBridge().getWebView().clearCache(true);
                       getBridge().getWebView().addJavascriptInterface(new Object() {
                           @JavascriptInterface
                           public void speak(String text, float rate, String utteranceId) {

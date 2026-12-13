@@ -1509,5 +1509,13 @@ updateTelemetryUI();
 addLog("先声 Warnfirst v2.0 双层反射+流式全双工系统已就绪");
 
 if ("serviceWorker" in navigator) {
-	navigator.serviceWorker.register("./sw.js").catch(() => {});
+	if (window.Capacitor || location.hostname === "localhost") {
+		// Inside native APK WebView, assets are already local: unregister any stale SW so APK updates take effect immediately!
+		navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => r.unregister())).catch(() => {});
+		if (typeof caches !== "undefined") {
+			caches.keys().then((keys) => keys.forEach((k) => caches.delete(k))).catch(() => {});
+		}
+	} else {
+		navigator.serviceWorker.register("./sw.js").catch(() => {});
+	}
 }
