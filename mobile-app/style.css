@@ -39,6 +39,64 @@ body {
 }
 
 .brand { display: flex; align-items: center; gap: 10px; }
+.top-actions { display: flex; align-items: center; gap: 8px; }
+.btn-sos {
+	background: rgba(239, 68, 68, 0.2);
+	border: 1px solid var(--danger);
+	color: #fecaca;
+	padding: 6px 10px;
+	font-size: 12px;
+	border-radius: 8px;
+}
+
+.mode-pills {
+	display: grid;
+	grid-template-columns: repeat(3, 1fr);
+	gap: 6px;
+	background: #0b1120;
+	padding: 4px;
+	border-radius: 10px;
+	border: 1px solid var(--border);
+}
+.pill-btn {
+	background: transparent;
+	padding: 7px 6px;
+	font-size: 12px;
+	border-radius: 7px;
+	color: var(--muted);
+}
+.pill-btn.active {
+	background: var(--card);
+	color: var(--text);
+	border: 1px solid var(--primary);
+}
+
+.memory-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 8px 12px;
+	background: #0b1120;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	font-size: 12px;
+}
+.mem-chip {
+	color: #cbd5e1;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.btn-scan {
+	background: #1e293b;
+	border: 1px solid var(--primary);
+	color: #93c5fd;
+	padding: 5px 10px;
+	font-size: 12px;
+	border-radius: 8px;
+	flex-shrink: 0;
+}
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
 .dot.online { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
 .dot.danger { background: var(--danger); box-shadow: 0 0 10px var(--danger); }

@@ -1,4 +1,4 @@
-const CACHE_NAME = "warnfirst-app-v1";
+const CACHE_NAME = "warnfirst-app-v2";
 const ASSETS = [
 	"./",
 	"./index.html",
@@ -8,6 +8,12 @@ const ASSETS = [
 	"./icon.svg",
 	"./core/response-arbiter.js",
 	"./core/hazard-watch.js",
+	"./core/risk-forecast.js",
+	"./core/view-guidance.js",
+	"./core/local-safety-guard.js",
+	"./core/compass-scan-tracker.js",
+	"./core/travel-mode.js",
+	"./core/dialogue-memory.js",
 ];
 
 self.addEventListener("install", (event) => {

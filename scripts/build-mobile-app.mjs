@@ -5,7 +5,16 @@ const root = process.cwd();
 const distAgent = resolve(root, "dist/agent");
 const targetCore = resolve(root, "mobile-app/core");
 
-const CORE_FILES = ["response-arbiter.js", "hazard-watch.js"];
+const CORE_FILES = [
+	"response-arbiter.js",
+	"hazard-watch.js",
+	"risk-forecast.js",
+	"view-guidance.js",
+	"local-safety-guard.js",
+	"compass-scan-tracker.js",
+	"travel-mode.js",
+	"dialogue-memory.js",
+];
 
 mkdirSync(targetCore, { recursive: true });
 

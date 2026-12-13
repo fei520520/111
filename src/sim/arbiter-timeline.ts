@@ -504,6 +504,36 @@ export const SCENARIOS: SimScenario[] = [
 			{ ...u("c2", "safety", "注意，左侧路边有一个垃圾桶", 3400, "hazard", "hazard:bin"), severity: "caution" },
 		],
 	},
+	{
+		id: "hazard-with-guidance",
+		label: "危险与绕行同句融合（去卫生间遇障碍）",
+		description: "盲人用户说要去卫生间，前方突然出现障碍物。融合策略把危险警告与绕行方向合成一句输出，避免“先喊停再等追问”的双倍延迟。",
+		build: () => [
+			u("q1", "task", "卫生间在走廊尽头右侧，请沿着当前通道向前走。", 0, "request"),
+			{ ...u("h1", "safety", "小心，前方有障碍物", 1200, "hazard", "hazard:obstacle"), severity: "halt", guidance: "向左绕两步再去卫生间" },
+		],
+	},
+	{
+		id: "risk-forecast-road",
+		label: "多场景动态风险预测（汽车起步/门闭合/来车）",
+		description: "覆盖路边汽车即将起步（3秒内 imminent -> halt）、商场门即将闭合（5秒 emerging -> caution）与电动车逼近（2秒 -> halt）的混合分级调度。",
+		build: () => [
+			{ ...u("f1", "safety", "前方旋转门约5秒后闭合", 0, "risk-forecast", "forecast:door-closing"), severity: "caution", guidance: "放慢脚步等下一格" },
+			{ ...u("f2", "safety", "前方汽车正在启动，约3秒后可能起步", 700, "risk-forecast", "forecast:vehicle-starting"), severity: "halt", guidance: "先在路边等一下" },
+			u("q1", "task", "等这辆车开走后，再从斑马线过马路。", 2900, "request"),
+			{ ...u("f3", "safety", "右侧电动车2秒后靠近", 3500, "risk-forecast", "forecast:approaching-traffic"), severity: "halt", guidance: "原地停一下" },
+		],
+	},
+	{
+		id: "active-camera-scan",
+		label: "主动引导盲人转头确认目标",
+		description: "走到卫生间大致区域后，系统主动发 clarify 引导盲人向右转镜头确认门牌；转头中途突发危险立刻抢占；危险过后完成入口确认。",
+		build: () => [
+			u("s1", "clarify", "已到卫生间大致区域，请原地慢慢把手机向右转一点，帮我确认入口", 0, "view-guidance"),
+			{ ...u("h1", "safety", "停下，右侧有人推餐车经过", 1400, "hazard", "hazard:cart"), severity: "halt", guidance: "靠墙站稳" },
+			u("c1", "task", "确认到了，卫生间入口就在你正前方两步处。", 4800, "request"),
+		],
+	},
 ];
 
 export const SCENARIO_IDS = SCENARIOS.map((scenario) => scenario.id);

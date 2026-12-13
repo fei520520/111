@@ -25,6 +25,8 @@ export interface Utterance {
 	kind: UtteranceKind;
 	/** Optional severity tier for `safety` utterances: "halt" outranks and may preempt "caution". */
 	severity?: SafetySeverity;
+	/** Optional short routing/detour hint fused with a safety alert to avoid two-step delay. */
+	guidance?: string;
 	text: string;
 	createdAtMs: number;
 	/** After `createdAtMs + ttlMs` the utterance is worthless: it must never be spoken. */
@@ -279,7 +281,10 @@ export function createSafetyFirstPolicy(options: SafetyFirstOptions = {}): Arbit
 						const firstClause = base.split(/[，,。！!；;]/)[0]?.trim() || base;
 						const candidate = firstClause.length <= maxSafetyChars + 2 ? firstClause : base.slice(0, maxSafetyChars);
 						const cleaned = candidate.replace(/[和与及跟的了在有请要会能，,、]+$/, "");
-						return cleaned || candidate;
+						const core = cleaned || candidate;
+						const rawDetour = utterance.guidance?.trim().replace(/^(?:请|先|可以)[，,、\s]*/, "") || "";
+						const detour = rawDetour.slice(0, 6).replace(/[和与及跟的了在有请要会能，,、]+$/, "");
+						return detour ? `${core}，${detour}` : core;
 					},
 				}),
 	};

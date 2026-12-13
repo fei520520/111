@@ -154,3 +154,20 @@ $env:VLM_TRIAL_PASSCODE="zpf"; npm.cmd run trial:web
 - 新增待办：「没丢不等于及时」（第二节），需要给安全行加延迟上限判据。
 
 验证：`npm run check` 通过（`test:sim` 47/47，含 9 场景 × 3 策略的一致性、矩阵上限、语速单调性、CSV 行数）；接口冒烟 `matrix 200 / 54 格`、`arbiter 200 rate=1.3 reasonDetail=kind-cooldown`。
+
+---
+
+## 八、2026-12-13 纯端侧独立 Android App 与 v1.2 八大引擎深度优化
+
+目标：彻底摆脱对电脑服务端的运行依赖，面向盲人真实出行痛点构建豆包级流畅语音对话与安全调度闭环。
+
+- [x] **纯端侧独立 App 与云端直链 APK**：`mobile-app/` + `scripts/build-mobile-app.mjs`（`npm run build:app` 同源同步 8 个核心模块）+ `capacitor.config.json` + `.github/workflows/build-android-apk.yml`（注入 Android 原生 `TextToSpeech` + `UtteranceProgressListener.onDone`、原生 `SpeechRecognizer` 中文语音识别、原生分级 `Vibrator` 触觉震动，并自动发布直链 `warnfirst-android.apk` 至 GitHub Releases）。
+- [x] **`safety-guided` 精修策略与防安全死锁**（`src/agent/response-arbiter.ts`）：支持严重度分层（`halt` 抢占 `caution`）、同源持续危险降级防死锁、作废被抢占旧回答、多源洪峰合并播报（`takeNextBatch`）、危险+绕行 `guidance` 同句紧凑融合、自然短句剥离尾部虚词、用户开麦说话态统一收口（`userSpeaking`）。
+- [x] **多场景动态风险预测**（`src/agent/risk-forecast.ts` + 单测）：覆盖汽车即将起步、车辆逼近、电梯/旋转门闭合、人群交汇、路面突变；按预计时间（≤3s `imminent` / 3–8s `emerging`）分级并做不对称置信度门控与盲人默认动作补全。
+- [x] **盲人主动转头确认引导 + 罗盘角度闭环**（`src/agent/view-guidance.ts`、`src/agent/compass-scan-tracker.ts` + 单测）：最多 3 轮防原地打转、危险中断后 `resumeScanAfterHazard` 自然续接；结合陀螺仪/罗盘跨 0°/360° 追踪实转满 25° 自动短震抓拍确认。
+- [x] **端侧 `<1ms` 零延迟安全兜底**（`src/agent/local-safety-guard.ts` + 单测）：32×24 灰度亮度与边缘能量检测镜头遮挡/极暗/严重模糊并本地秒级报警；连续 2 次云端超时自动触发断网熔断告警与恢复播报。
+- [x] **三档出行模式与语音 SOS 求助**（`src/agent/travel-mode.ts` + 单测）：`minimal` / `standard` / `explore` 三档过滤 + 语音/一键 SOS 求助播报。
+- [x] **三层出行对话记忆引擎**（`src/agent/dialogue-memory.ts` + 单测）：第一层钉住目的地与关注槽（不被多轮问答挤丢）；第二层仅记录真实已播报语音（统一合并聊天、安全预警与视角引导，修复未播污染 Bug）；第三层滚动行程摘要与 30 分钟本地持久化恢复。
+- [x] **模拟器扩展至 17 场景 × 5 策略**：新增 `safety-deadlock`、`ambient-noise-storm`、`clarify-then-hazard`、`multi-obstacle-detour`、`halt-preempts-caution`、`hazard-with-guidance`、`risk-forecast-road`、`active-camera-scan`。51 格压测（`run/sim-matrix-v12.csv`）中 `safety-guided` 相比 `safety-first` 安全丢失 `7 -> 3`（-57.1%）、未及时送达 `28 -> 13`（-53.6%）、最坏安全延迟 `5460ms -> 4360ms`。
+
+验证：`tsc --noEmit` 通过；`node --check mobile-app/app.js` 通过；`test:hazard` **54/54** 通过；`test:sim` **107/107** 通过（总计 **161 项全绿**）。

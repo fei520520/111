@@ -113,7 +113,10 @@ export function createSafetyFirstPolicy(options = {}) {
                     const firstClause = base.split(/[，,。！!；;]/)[0]?.trim() || base;
                     const candidate = firstClause.length <= maxSafetyChars + 2 ? firstClause : base.slice(0, maxSafetyChars);
                     const cleaned = candidate.replace(/[和与及跟的了在有请要会能，,、]+$/, "");
-                    return cleaned || candidate;
+                    const core = cleaned || candidate;
+                    const rawDetour = utterance.guidance?.trim().replace(/^(?:请|先|可以)[，,、\s]*/, "") || "";
+                    const detour = rawDetour.slice(0, 6).replace(/[和与及跟的了在有请要会能，,、]+$/, "");
+                    return detour ? `${core}，${detour}` : core;
                 },
             }),
     };
