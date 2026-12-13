@@ -58,8 +58,7 @@ let hazardTimer = null;
 let hazardBusy = false;
 let drillTimers = [];
 let currentSpeakToken = 0;
-// Track recently alerted hazards so the same persistent obstacle doesn't deadlock the user's "how do I walk?" question.
-const acknowledgedHazards = new Map();
+// Single source of truth: scheduling state lives in `arbiterState` via `response-arbiter.js`.
 let lastActiveHazardText = "";
 let lastHaltAtMs = 0;
 let consecutiveClearCount = 0;
@@ -68,10 +67,13 @@ let handsFreeMode = false;
 let isListening = false;
 let activeNativeTtsFinish = null;
 let activeNativeTtsUid = "";
+let prevThumbLuma = null;
+let lastHazardCheckMs = 0;
 const conversationHistory = [];
 const MAX_HISTORY_TURNS = 8;
-const SAME_HAZARD_SILENCE_MS = 15000;
 const CLEAR_HYSTERESIS_COUNT = 2;
+const STATIC_CHECK_INTERVAL_MS = 12000;
+const FRAME_DIFF_THRESHOLD = 4.5;
 
 const COMPANION_SYSTEM_PROMPT = `你是「先声」，一位陪伴视障朋友出行的贴身智能语音伙伴，说话风格像豆包一样自然、温暖、口语化、反应快。
 规则：
@@ -172,6 +174,64 @@ function triggerHaptic(level) {
 	}
 }
 
+function scheduleHandsFreeListen() {
+	if (!handsFreeMode || isListening) return;
+	setTimeout(() => {
+		if (handsFreeMode && !arbiterState.speaking && !isListening) {
+			startListeningOnce();
+		}
+	}, 350);
+}
+
+function playSpeech(text, rate, onComplete) {
+	const token = ++currentSpeakToken;
+	let doneCalled = false;
+	const done = () => {
+		if (doneCalled || token !== currentSpeakToken) return;
+		doneCalled = true;
+		onComplete();
+	};
+
+	if (muted) {
+		setTimeout(done, Math.max(900, 400 + text.length * 140));
+		return;
+	}
+
+	const bridge = androidTtsBridge();
+	if (bridge) {
+		if (isListening && typeof bridge.stopListening === "function") {
+			try { bridge.stopListening(); } catch { /* ignore */ }
+			setListeningUI(false, "🔊 播报中…（点此结束）");
+		}
+		stopNativeOrWebTts();
+		const uid = `wf_${token}`;
+		activeNativeTtsUid = uid;
+		activeNativeTtsFinish = done;
+		try {
+			bridge.speak(text, rate, uid);
+		} catch (err) {
+			addLog(`原生语音播报异常：${err?.message || err}`, "drop");
+			done();
+			return;
+		}
+		setTimeout(done, Math.max(4000, 1500 + text.length * 320));
+		return;
+	}
+
+	if (typeof window.speechSynthesis === "undefined") {
+		setTimeout(done, Math.max(900, 400 + text.length * 140));
+		return;
+	}
+
+	window.speechSynthesis.cancel();
+	const msg = new SpeechSynthesisUtterance(text);
+	msg.lang = "zh-CN";
+	msg.rate = rate;
+	msg.onend = done;
+	msg.onerror = done;
+	window.speechSynthesis.speak(msg);
+}
+
 function speakUtterance(utterance, merged = []) {
 	const parts = [utterance, ...merged].map((u) => spokenText(u));
 	const text = parts.join("，");
@@ -192,9 +252,7 @@ function speakUtterance(utterance, merged = []) {
 		triggerHaptic(utterance.severity === "caution" ? "caution" : "halt");
 	}
 
-	const token = ++currentSpeakToken;
-	const finish = () => {
-		if (token !== currentSpeakToken) return;
+	playSpeech(text, utterance.kind === "safety" ? 1.15 : 1.0, () => {
 		arbiterState = markFinished(arbiterState);
 		const policy = activePolicyEntry().policy;
 		const next = takeNextBatch(arbiterState, Date.now(), Boolean(policy.mergeSafetyFlood));
@@ -211,104 +269,23 @@ function speakUtterance(utterance, merged = []) {
 			speechKindTag.className = "tag";
 			speechText.textContent = cueText;
 			addLog(`自然过渡提示：${cueText}`);
-			const bridge = androidTtsBridge();
-			if (!muted) {
-				if (bridge) {
-					try { bridge.speak(cueText, 1.0); } catch { /* ignore */ }
-				} else if (typeof window.speechSynthesis !== "undefined") {
-					const cueMsg = new SpeechSynthesisUtterance(cueText);
-					cueMsg.lang = "zh-CN";
-					window.speechSynthesis.speak(cueMsg);
-				}
-			}
-		} else if (handsFreeMode && !isListening) {
-			// Continuous hands-free dialogue: automatically resume listening right after finishing speech.
-			setTimeout(() => {
-				if (handsFreeMode && !arbiterState.speaking && !isListening) {
-					startListeningOnce();
-				}
-			}, 350);
+			playSpeech(cueText, 1.0, () => {
+				scheduleHandsFreeListen();
+			});
+		} else {
+			scheduleHandsFreeListen();
 		}
-	};
-
-	if (muted) {
-		const fakeMs = Math.max(900, 400 + text.length * 140);
-		setTimeout(finish, fakeMs);
-		return;
-	}
-
-	const bridge = androidTtsBridge();
-	if (bridge) {
-		// Pause microphone while speaking to prevent echo self-triggering.
-		if (isListening && typeof bridge.stopListening === "function") {
-			try { bridge.stopListening(); } catch { /* ignore */ }
-			setListeningUI(false, "🔊 播报中…（点此结束）");
-		}
-		stopNativeOrWebTts();
-		const uid = `wf_${token}`;
-		activeNativeTtsUid = uid;
-		activeNativeTtsFinish = finish;
-		try {
-			bridge.speak(text, utterance.kind === "safety" ? 1.15 : 1.0, uid);
-		} catch (err) {
-			addLog(`原生语音播报异常：${err?.message || err}`, "drop");
-			finish();
-			return;
-		}
-		// Fallback watchdog in case the device TTS engine never fires onDone.
-		const fallbackMs = Math.max(4000, 1500 + text.length * 320);
-		setTimeout(finish, fallbackMs);
-		return;
-	}
-
-	if (typeof window.speechSynthesis === "undefined") {
-		const fakeMs = Math.max(900, 400 + text.length * 140);
-		setTimeout(finish, fakeMs);
-		return;
-	}
-
-	window.speechSynthesis.cancel();
-	const msg = new SpeechSynthesisUtterance(text);
-	msg.lang = "zh-CN";
-	msg.rate = utterance.kind === "safety" ? 1.15 : 1.0;
-	msg.onend = finish;
-	msg.onerror = finish;
-	window.speechSynthesis.speak(msg);
+	});
 }
 
 function submitCandidate(candidate) {
 	const nowMs = Date.now();
-
-	// 1. Prevent safety deadlock: if the exact same hazard (latchKey) was already alerted within 15s,
-	// do NOT repeatedly yell "stop" or interrupt the user's "how should I walk?" answer.
-	if (candidate.kind === "safety" && candidate.latchKey) {
-		const lastAlertMs = acknowledgedHazards.get(candidate.latchKey);
-		if (lastAlertMs && nowMs - lastAlertMs < SAME_HAZARD_SILENCE_MS) {
-			addLog(`SKIP [safety] 已告警同一危险，避免打断绕行指导 · ${spokenText(candidate)}`, "drop");
-			return;
-		}
-	}
-
-	// 1.5 Protect user while speaking: only "halt" may interrupt the microphone; "caution"/"ambient" wait in queue.
-	if (isListening && !(candidate.kind === "safety" && candidate.severity !== "caution")) {
-		arbiterState = { ...arbiterState, pending: [...arbiterState.pending, candidate] };
-		updateHeader();
-		addLog(`QUEUE [${candidate.kind}] 用户正在说话，延后播报 · ${spokenText(candidate)}`, "drop");
-		return;
-	}
-
 	const policy = activePolicyEntry().policy;
-	const decision = decideUtterance(candidate, arbiterState, nowMs, policy);
+	const decision = decideUtterance(candidate, { ...arbiterState, userSpeaking: isListening }, nowMs, policy);
 	arbiterState = decision.nextState;
 
-	// 2. Break interrupt-replay loop: when safety preempts an old task answer, drop the stale answer
-	// instead of endlessly re-queueing and repeating it after the warning.
 	if (decision.action === "replace" && candidate.kind === "safety" && decision.preemptedId) {
 		preemptedTaskNeedsCue = true;
-		arbiterState = {
-			...arbiterState,
-			pending: arbiterState.pending.filter((u) => u.id !== decision.preemptedId),
-		};
 	}
 	if (candidate.kind === "task") {
 		preemptedTaskNeedsCue = false;
@@ -324,7 +301,6 @@ function submitCandidate(candidate) {
 
 	if (decision.action === "speak" || decision.action === "replace") {
 		if (candidate.kind === "safety") {
-			if (candidate.latchKey) acknowledgedHazards.set(candidate.latchKey, nowMs);
 			lastActiveHazardText = candidate.text;
 			if (candidate.severity !== "caution") lastHaltAtMs = nowMs;
 		}
@@ -377,14 +353,38 @@ function captureFrameBase64() {
 	return captureCanvas.toDataURL("image/jpeg", 0.72).split(",")[1];
 }
 
-async function callQwenVision(promptText, base64Jpeg) {
+function computeFrameDiff() {
+	if (!cameraStream || !cameraVideo.videoWidth) return 999;
+	const w = 32;
+	const h = 24;
+	captureCanvas.width = w;
+	captureCanvas.height = h;
+	const ctx = captureCanvas.getContext("2d", { willReadFrequently: true });
+	ctx.drawImage(cameraVideo, 0, 0, w, h);
+	const pixels = ctx.getImageData(0, 0, w, h).data;
+	const luma = new Uint8Array(w * h);
+	for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+		luma[i] = (pixels[p] * 77 + pixels[p + 1] * 150 + pixels[p + 2] * 29) >> 8;
+	}
+	if (!prevThumbLuma) {
+		prevThumbLuma = luma;
+		return 999;
+	}
+	let sum = 0;
+	for (let i = 0; i < luma.length; i++) sum += Math.abs(luma[i] - prevThumbLuma[i]);
+	prevThumbLuma = luma;
+	return sum / luma.length;
+}
+
+async function callQwenVision(promptText, base64Frames) {
 	if (!config.apiKey.trim()) {
 		throw new Error("请先在「设置」页填写 Qwen API Key");
 	}
 	const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
 	const content = [{ type: "text", text: promptText }];
-	if (base64Jpeg) {
-		content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64Jpeg}` } });
+	const frames = Array.isArray(base64Frames) ? base64Frames : (base64Frames ? [base64Frames] : []);
+	for (const b64 of frames) {
+		content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${b64}` } });
 	}
 	const resp = await fetch(url, {
 		method: "POST",
@@ -393,7 +393,7 @@ async function callQwenVision(promptText, base64Jpeg) {
 			Authorization: `Bearer ${config.apiKey.trim()}`,
 		},
 		body: JSON.stringify({
-			model: config.model.trim() || "qwen-vl-plus",
+			model: config.model.trim() || "qwen3-vl-plus",
 			messages: [{ role: "user", content }],
 			temperature: 0,
 			max_tokens: 260,
@@ -409,22 +409,34 @@ async function callQwenVision(promptText, base64Jpeg) {
 
 async function runHazardOnce() {
 	if (hazardBusy || !cameraStream) return;
-	const b64 = captureFrameBase64();
-	if (!b64) return;
+	const now = Date.now();
+	const diff = computeFrameDiff();
+	if (diff < FRAME_DIFF_THRESHOLD && now - lastHazardCheckMs < STATIC_CHECK_INTERVAL_MS) {
+		return;
+	}
+	const frame1 = captureFrameBase64();
+	if (!frame1) return;
 	hazardBusy = true;
+	lastHazardCheckMs = now;
 	try {
-		const raw = await callQwenVision(HAZARD_PROMPT, b64);
+		// Capture a second frame 600ms later so the VLM can judge approaching motion trends.
+		await new Promise((r) => setTimeout(r, 600));
+		const frame2 = captureFrameBase64();
+		const frames = frame2 ? [frame1, frame2] : [frame1];
+		const motionNote = frames.length === 2
+			? "\n\n（以上两张图按时间先后间隔约 0.6 秒，请结合画面变化判断车辆或行人是否正在靠近。）"
+			: "";
+		const raw = await callQwenVision(HAZARD_PROMPT + motionNote, frames);
 		const jsonMatch = raw.match(/\{[\s\S]*\}/);
-		const assessment = parseHazardReply(jsonMatch ? jsonMatch[0] : raw, [`frame-${Date.now()}`]);
+		const assessment = parseHazardReply(jsonMatch ? jsonMatch[0] : raw, frames.map((_, i) => `frame-${Date.now()}-${i}`));
 		const utterance = hazardToUtterance(assessment, Date.now());
 		if (utterance) {
 			consecutiveClearCount = 0;
 			submitCandidate(utterance);
 		} else {
-			// Hysteresis: require 2 consecutive "clear" verdicts before resetting acknowledged hazards.
+			// Hysteresis: require 2 consecutive "clear" verdicts before clearing active hazard context.
 			consecutiveClearCount += 1;
 			if (consecutiveClearCount >= CLEAR_HYSTERESIS_COUNT) {
-				acknowledgedHazards.clear();
 				lastActiveHazardText = "";
 			}
 			addLog(`危险巡检：前方安全 (clear ×${consecutiveClearCount})`);
@@ -642,7 +654,6 @@ function stopAllPlayback() {
 	currentSpeakToken++;
 	stopNativeOrWebTts();
 	arbiterState = createArbiterState();
-	acknowledgedHazards.clear();
 	lastActiveHazardText = "";
 	preemptedTaskNeedsCue = false;
 	speechKindTag.textContent = "待机";

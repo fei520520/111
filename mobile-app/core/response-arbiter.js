@@ -159,6 +159,19 @@ export function decideUtterance(candidate, state, nowMs, policy = safetyFirstPol
         const detail = policy.explainRepeat?.(candidate, state.recent, nowMs, limits) ?? null;
         return decision("drop", "cooldown-or-duplicate", null, pending, null, null, null, detail);
     }
+    // While the user is actively speaking, only a "halt" safety warning may interrupt the microphone;
+    // everything else (including "caution") queues cleanly through the standard priority & cap rules.
+    if (state.userSpeaking && !(candidate.kind === "safety" && safetySeverityOf(candidate) === "halt")) {
+        if (pending.length < limits.maxPending) {
+            return decision("queue", "queued-while-user-speaking", null, sortPending([...pending, candidate]));
+        }
+        const sorted = sortPending([...pending, candidate]);
+        const worst = sorted[sorted.length - 1];
+        if (worst.id === candidate.id)
+            return decision("drop", "queue-full-lowest-priority", null, pending);
+        const evicted = sorted.filter((utterance) => utterance.id !== worst.id);
+        return decision("queue", "queue-full-evicted-lower-priority", null, evicted, null, null, worst.id);
+    }
     // Nothing is being spoken: take the channel.
     if (!state.speaking)
         return decision("speak", "channel-idle", candidate, pending);
