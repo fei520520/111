@@ -62,7 +62,18 @@ let currentSpeakToken = 0;
 const acknowledgedHazards = new Map();
 let lastActiveHazardText = "";
 let preemptedTaskNeedsCue = false;
+let handsFreeMode = false;
+let isListening = false;
+const conversationHistory = [];
+const MAX_HISTORY_TURNS = 8;
 const SAME_HAZARD_SILENCE_MS = 15000;
+
+const COMPANION_SYSTEM_PROMPT = `你是「先声」，一位陪伴视障朋友出行的贴身智能语音伙伴，说话风格像豆包一样自然、温暖、口语化、反应快。
+规则：
+1. 用自然口语直接回答，控制在 25 到 50 字以内，不要用 Markdown、不要用编号列表、不要念奇怪的符号。
+2. 描述方向时优先用时钟方位和步数（比如“十点钟方向两步远”或“你左手边一米处”），不要说“画面左上角”。
+3. 如果你刚才提醒过危险，用户停下后问怎么走，请直接结合眼前画面给出清晰、安全的绕行方向，不要反复只说停下。
+4. 看不清或画面里没有就坦诚直说，不要编造。`;
 
 // DOM refs
 const $ = (id) => document.getElementById(id);
@@ -78,6 +89,8 @@ const queueInfo = $("queueInfo");
 const speechText = $("speechText");
 const btnCamera = $("btnCamera");
 const btnHazardLoop = $("btnHazardLoop");
+const btnVoiceCall = $("btnVoiceCall");
+const btnReadText = $("btnReadText");
 const askInput = $("askInput");
 const btnVoiceAsk = $("btnVoiceAsk");
 const btnSendAsk = $("btnSendAsk");
@@ -192,6 +205,13 @@ function speakUtterance(utterance, merged = []) {
 					window.speechSynthesis.speak(cueMsg);
 				}
 			}
+		} else if (handsFreeMode && !isListening) {
+			// Continuous hands-free dialogue: automatically resume listening right after finishing speech.
+			setTimeout(() => {
+				if (handsFreeMode && !arbiterState.speaking && !isListening) {
+					startListeningOnce();
+				}
+			}, 350);
 		}
 	};
 
@@ -402,50 +422,168 @@ function toggleHazardLoop() {
 	hazardTimer = setInterval(runHazardOnce, sec * 1000);
 }
 
-async function handleUserAsk() {
-	const q = askInput.value.trim();
+async function callQwenChat(userText, base64Jpeg) {
+	if (!config.apiKey.trim()) {
+		throw new Error("请先在「设置」页填写 Qwen API Key");
+	}
+	const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+	const hazardCtx = lastActiveHazardText
+		? `\n[当前状态：系统刚刚提醒过危险「${lastActiveHazardText}」，用户已停下，请结合画面优先给出安全绕行建议。]`
+		: "";
+	const messages = [
+		{ role: "system", content: COMPANION_SYSTEM_PROMPT + hazardCtx },
+		...conversationHistory.slice(-(MAX_HISTORY_TURNS * 2)),
+	];
+	const userContent = [{ type: "text", text: userText }];
+	if (base64Jpeg) {
+		userContent.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64Jpeg}` } });
+	}
+	messages.push({ role: "user", content: userContent });
+
+	const resp = await fetch(url, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Authorization: `Bearer ${config.apiKey.trim()}`,
+		},
+		body: JSON.stringify({
+			model: config.model.trim() || "qwen3-vl-plus",
+			messages,
+			temperature: 0.4,
+			max_tokens: 220,
+		}),
+	});
+	const data = await resp.json().catch(() => ({}));
+	if (!resp.ok) {
+		throw new Error(data?.error?.message || `HTTP ${resp.status}`);
+	}
+	const reply = (data?.choices?.[0]?.message?.content || "").trim();
+	if (reply) {
+		conversationHistory.push({ role: "user", content: userText });
+		conversationHistory.push({ role: "assistant", content: reply });
+		while (conversationHistory.length > MAX_HISTORY_TURNS * 2) conversationHistory.shift();
+	}
+	return reply;
+}
+
+async function handleUserAsk(overrideText = "") {
+	const q = (overrideText || askInput.value).trim();
 	if (!q) return;
-	askInput.value = "";
+	if (!overrideText) askInput.value = "";
 	const b64 = captureFrameBase64();
-	addLog(`用户提问：${q}`);
+	addLog(`我说：${q}`);
 	try {
-		const hazardCtx = lastActiveHazardText ? `\n注意：系统刚刚已提醒过危险「${lastActiveHazardText}」，用户已经停下，请直接告诉他具体往哪边绕行或下一步怎么做，不要只重复让他停下。` : "";
-		const prompt = `你是第一视角语音助理，请用简洁中文（40字以内）直接回答用户问题。如果看不到请直说。${hazardCtx}\n用户问题：${q}`;
-		const answer = (await callQwenVision(prompt, b64)).trim();
+		const answer = await callQwenChat(q, b64);
 		submitCandidate({
 			id: `req-${Date.now()}`,
 			kind: "task",
-			text: answer || "暂时无法识别画面。",
+			text: answer || "我没太看清，能把镜头稍微挪一下吗？",
 			createdAtMs: Date.now(),
-			ttlMs: 15000,
+			ttlMs: 18000,
 			source: "request",
 		});
 	} catch (err) {
-		addLog(`提问失败：${err.message}`, "drop");
+		addLog(`对话失败：${err.message}`, "drop");
+		if (handsFreeMode) {
+			setTimeout(() => { if (handsFreeMode && !isListening) startListeningOnce(); }, 1500);
+		}
 	}
 }
 
-function startVoiceAsk() {
+function setListeningUI(active, label = "") {
+	isListening = active;
+	btnVoiceAsk.textContent = active ? "⏺" : "🎤";
+	if (handsFreeMode) {
+		btnVoiceCall.classList.add("active");
+		btnVoiceCall.textContent = active ? "🎙️ 正在听你说话…（点此结束）" : (label || "🎙️ 对话中…（点此结束）");
+	} else {
+		btnVoiceCall.classList.remove("active");
+		btnVoiceCall.textContent = "🎙️ 开始连续语音对话（像豆包一样聊）";
+	}
+}
+
+window.onNativeSpeechState = (state) => {
+	if (state === "listening") setListeningUI(true);
+	else if (state === "processing") setListeningUI(false, "💭 正在思考…（点此结束）");
+};
+
+window.onNativeSpeechResult = (text) => {
+	setListeningUI(false, "💭 正在回答…（点此结束）");
+	const clean = (text || "").trim();
+	if (clean) {
+		void handleUserAsk(clean);
+	} else if (handsFreeMode) {
+		setTimeout(() => { if (handsFreeMode && !isListening && !arbiterState.speaking) startListeningOnce(); }, 600);
+	}
+};
+
+window.onNativeSpeechError = (err) => {
+	setListeningUI(false);
+	if (err === "err_7" || err === "err_6") {
+		if (handsFreeMode) {
+			setTimeout(() => { if (handsFreeMode && !isListening && !arbiterState.speaking) startListeningOnce(); }, 700);
+		}
+		return;
+	}
+	addLog(`语音识别提示：${err}`, "drop");
+};
+
+function startListeningOnce() {
+	if (isListening) return;
+	stopNativeOrWebTts();
+	triggerHaptic("tap");
+	const bridge = androidTtsBridge();
+	if (bridge && typeof bridge.startListening === "function") {
+		setListeningUI(true);
+		bridge.startListening();
+		return;
+	}
 	const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 	if (!SR) {
-		addLog("当前浏览器不支持语音识别，请直接输入文字", "drop");
+		addLog("当前环境不支持语音识别，请直接输入文字", "drop");
+		handsFreeMode = false;
+		setListeningUI(false);
 		return;
 	}
 	const rec = new SR();
 	rec.lang = "zh-CN";
 	rec.interimResults = false;
-	triggerHaptic("tap");
-	btnVoiceAsk.textContent = "⏺";
+	setListeningUI(true);
 	rec.onresult = (e) => {
 		const text = e.results?.[0]?.[0]?.transcript || "";
-		if (text) {
-			askInput.value = text;
-			void handleUserAsk();
-		}
+		window.onNativeSpeechResult(text);
 	};
-	rec.onend = () => { btnVoiceAsk.textContent = "🎤"; };
-	rec.onerror = () => { btnVoiceAsk.textContent = "🎤"; };
+	rec.onend = () => {
+		if (isListening) setListeningUI(false);
+	};
+	rec.onerror = (e) => {
+		window.onNativeSpeechError(e?.error || "error");
+	};
 	rec.start();
+}
+
+function toggleVoiceCall() {
+	handsFreeMode = !handsFreeMode;
+	if (handsFreeMode) {
+		addLog("🎙️ 已开启连续语音对话模式（说完自动续听）");
+		startListeningOnce();
+	} else {
+		const bridge = androidTtsBridge();
+		if (bridge && typeof bridge.stopListening === "function") {
+			try { bridge.stopListening(); } catch { /* ignore */ }
+		}
+		setListeningUI(false);
+		addLog("已结束连续语音对话");
+	}
+}
+
+function startVoiceAsk() {
+	startListeningOnce();
+}
+
+function handleReadText() {
+	triggerHaptic("tap");
+	void handleUserAsk("请帮我念一下眼前画面里最重要的文字、牌子或标识，如果没有文字就直说没有。");
 }
 
 // Offline Drills
@@ -580,7 +718,9 @@ btnMute.addEventListener("click", () => {
 
 btnCamera.addEventListener("click", toggleCamera);
 btnHazardLoop.addEventListener("click", toggleHazardLoop);
-btnSendAsk.addEventListener("click", handleUserAsk);
+btnVoiceCall.addEventListener("click", toggleVoiceCall);
+btnReadText.addEventListener("click", handleReadText);
+btnSendAsk.addEventListener("click", () => void handleUserAsk());
 askInput.addEventListener("keydown", (e) => { if (e.key === "Enter") void handleUserAsk(); });
 btnVoiceAsk.addEventListener("click", startVoiceAsk);
 btnClearLog.addEventListener("click", () => { logList.innerHTML = ""; });

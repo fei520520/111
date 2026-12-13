@@ -45,19 +45,90 @@ jobs:
           cat <<'EOF' > android/app/src/main/java/com/warnfirst/app/MainActivity.java
           package com.warnfirst.app;
 
+          import android.Manifest;
           import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.os.VibrationEffect;
           import android.os.Vibrator;
+          import android.speech.RecognitionListener;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
           import android.speech.tts.TextToSpeech;
           import android.webkit.JavascriptInterface;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
+          import java.util.ArrayList;
           import java.util.Locale;
 
           public class MainActivity extends BridgeActivity {
               private TextToSpeech tts;
               private Vibrator vibrator;
+              private SpeechRecognizer speechRecognizer;
+              private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+              private void evalJs(String js) {
+                  mainHandler.post(() -> {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().evaluateJavascript(js, null);
+                      }
+                  });
+              }
+
+              private String quoteJs(String s) {
+                  if (s == null) return "\"\"";
+                  return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ") + "\"";
+              }
+
+              private void startNativeListening() {
+                  mainHandler.post(() -> {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                          ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, 1001);
+                          evalJs("window.onNativeSpeechError && window.onNativeSpeechError('请允许麦克风权限后重试')");
+                          return;
+                      }
+                      if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                          evalJs("window.onNativeSpeechError && window.onNativeSpeechError('系统未安装语音识别服务')");
+                          return;
+                      }
+                      if (speechRecognizer == null) {
+                          speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                          speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                              @Override public void onReadyForSpeech(Bundle params) { evalJs("window.onNativeSpeechState && window.onNativeSpeechState('listening')"); }
+                              @Override public void onBeginningOfSpeech() {}
+                              @Override public void onRmsChanged(float rmsdB) {}
+                              @Override public void onBufferReceived(byte[] buffer) {}
+                              @Override public void onEndOfSpeech() { evalJs("window.onNativeSpeechState && window.onNativeSpeechState('processing')"); }
+                              @Override public void onError(int error) { evalJs("window.onNativeSpeechError && window.onNativeSpeechError('err_" + error + "')"); }
+                              @Override public void onResults(Bundle results) {
+                                  ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                                  String text = (matches != null && !matches.isEmpty()) ? matches.get(0) : "";
+                                  evalJs("window.onNativeSpeechResult && window.onNativeSpeechResult(" + quoteJs(text) + ")");
+                              }
+                              @Override public void onPartialResults(Bundle partialResults) {}
+                              @Override public void onEvent(int eventType, Bundle params) {}
+                          });
+                      }
+                      Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                      intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                      intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN");
+                      intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+                      speechRecognizer.startListening(intent);
+                  });
+              }
+
+              private void stopNativeListening() {
+                  mainHandler.post(() -> {
+                      if (speechRecognizer != null) {
+                          try { speechRecognizer.stopListening(); } catch (Exception ignored) {}
+                      }
+                  });
+              }
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -84,6 +155,14 @@ jobs:
                               }
                           }
                           @JavascriptInterface
+                          public void startListening() {
+                              startNativeListening();
+                          }
+                          @JavascriptInterface
+                          public void stopListening() {
+                              stopNativeListening();
+                          }
+                          @JavascriptInterface
                           public void vibrate(String level) {
                               if (vibrator == null || !vibrator.hasVibrator()) return;
                               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -106,6 +185,9 @@ jobs:
 
               @Override
               public void onDestroy() {
+                  if (speechRecognizer != null) {
+                      speechRecognizer.destroy();
+                  }
                   if (tts != null) {
                       tts.stop();
                       tts.shutdown();
