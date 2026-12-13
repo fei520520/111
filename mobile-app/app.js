@@ -61,12 +61,17 @@ let currentSpeakToken = 0;
 // Track recently alerted hazards so the same persistent obstacle doesn't deadlock the user's "how do I walk?" question.
 const acknowledgedHazards = new Map();
 let lastActiveHazardText = "";
+let lastHaltAtMs = 0;
+let consecutiveClearCount = 0;
 let preemptedTaskNeedsCue = false;
 let handsFreeMode = false;
 let isListening = false;
+let activeNativeTtsFinish = null;
+let activeNativeTtsUid = "";
 const conversationHistory = [];
 const MAX_HISTORY_TURNS = 8;
 const SAME_HAZARD_SILENCE_MS = 15000;
+const CLEAR_HYSTERESIS_COUNT = 2;
 
 const COMPANION_SYSTEM_PROMPT = `你是「先声」，一位陪伴视障朋友出行的贴身智能语音伙伴，说话风格像豆包一样自然、温暖、口语化、反应快。
 规则：
@@ -135,6 +140,8 @@ function androidTtsBridge() {
 }
 
 function stopNativeOrWebTts() {
+	activeNativeTtsFinish = null;
+	activeNativeTtsUid = "";
 	const bridge = androidTtsBridge();
 	if (bridge) {
 		try { bridge.stop(); } catch { /* ignore */ }
@@ -143,6 +150,15 @@ function stopNativeOrWebTts() {
 		try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
 	}
 }
+
+window.onNativeTtsDone = (uid) => {
+	if (activeNativeTtsFinish && (!uid || uid === activeNativeTtsUid)) {
+		const cb = activeNativeTtsFinish;
+		activeNativeTtsFinish = null;
+		activeNativeTtsUid = "";
+		cb();
+	}
+};
 
 function triggerHaptic(level) {
 	const bridge = androidTtsBridge();
@@ -223,14 +239,25 @@ function speakUtterance(utterance, merged = []) {
 
 	const bridge = androidTtsBridge();
 	if (bridge) {
+		// Pause microphone while speaking to prevent echo self-triggering.
+		if (isListening && typeof bridge.stopListening === "function") {
+			try { bridge.stopListening(); } catch { /* ignore */ }
+			setListeningUI(false, "🔊 播报中…（点此结束）");
+		}
 		stopNativeOrWebTts();
+		const uid = `wf_${token}`;
+		activeNativeTtsUid = uid;
+		activeNativeTtsFinish = finish;
 		try {
-			bridge.speak(text, utterance.kind === "safety" ? 1.15 : 1.0);
+			bridge.speak(text, utterance.kind === "safety" ? 1.15 : 1.0, uid);
 		} catch (err) {
 			addLog(`原生语音播报异常：${err?.message || err}`, "drop");
+			finish();
+			return;
 		}
-		const estMs = Math.max(900, 450 + text.length * (utterance.kind === "safety" ? 150 : 185));
-		setTimeout(finish, estMs);
+		// Fallback watchdog in case the device TTS engine never fires onDone.
+		const fallbackMs = Math.max(4000, 1500 + text.length * 320);
+		setTimeout(finish, fallbackMs);
 		return;
 	}
 
@@ -262,6 +289,14 @@ function submitCandidate(candidate) {
 		}
 	}
 
+	// 1.5 Protect user while speaking: only "halt" may interrupt the microphone; "caution"/"ambient" wait in queue.
+	if (isListening && !(candidate.kind === "safety" && candidate.severity !== "caution")) {
+		arbiterState = { ...arbiterState, pending: [...arbiterState.pending, candidate] };
+		updateHeader();
+		addLog(`QUEUE [${candidate.kind}] 用户正在说话，延后播报 · ${spokenText(candidate)}`, "drop");
+		return;
+	}
+
 	const policy = activePolicyEntry().policy;
 	const decision = decideUtterance(candidate, arbiterState, nowMs, policy);
 	arbiterState = decision.nextState;
@@ -291,6 +326,7 @@ function submitCandidate(candidate) {
 		if (candidate.kind === "safety") {
 			if (candidate.latchKey) acknowledgedHazards.set(candidate.latchKey, nowMs);
 			lastActiveHazardText = candidate.text;
+			if (candidate.severity !== "caution") lastHaltAtMs = nowMs;
 		}
 		if (decision.action === "replace") stopNativeOrWebTts();
 		if (decision.speak) speakUtterance(decision.speak);
@@ -362,6 +398,7 @@ async function callQwenVision(promptText, base64Jpeg) {
 			temperature: 0,
 			max_tokens: 260,
 		}),
+		signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined,
 	});
 	const data = await resp.json().catch(() => ({}));
 	if (!resp.ok) {
@@ -381,12 +418,16 @@ async function runHazardOnce() {
 		const assessment = parseHazardReply(jsonMatch ? jsonMatch[0] : raw, [`frame-${Date.now()}`]);
 		const utterance = hazardToUtterance(assessment, Date.now());
 		if (utterance) {
+			consecutiveClearCount = 0;
 			submitCandidate(utterance);
 		} else {
-			// Path is clear again: reset acknowledged hazards so future dangers alert immediately.
-			acknowledgedHazards.clear();
-			lastActiveHazardText = "";
-			addLog("危险巡检：前方安全 (clear)");
+			// Hysteresis: require 2 consecutive "clear" verdicts before resetting acknowledged hazards.
+			consecutiveClearCount += 1;
+			if (consecutiveClearCount >= CLEAR_HYSTERESIS_COUNT) {
+				acknowledgedHazards.clear();
+				lastActiveHazardText = "";
+			}
+			addLog(`危险巡检：前方安全 (clear ×${consecutiveClearCount})`);
 		}
 	} catch (err) {
 		addLog(`危险巡检失败：${err.message}`, "drop");
@@ -430,8 +471,9 @@ async function callQwenChat(userText, base64Jpeg) {
 	const hazardCtx = lastActiveHazardText
 		? `\n[当前状态：系统刚刚提醒过危险「${lastActiveHazardText}」，用户已停下，请结合画面优先给出安全绕行建议。]`
 		: "";
+	const camCtx = base64Jpeg ? "" : "\n[注意：当前未开启摄像头，你看不到实时画面，如用户问眼前有什么请提醒他先开启摄像头。]";
 	const messages = [
-		{ role: "system", content: COMPANION_SYSTEM_PROMPT + hazardCtx },
+		{ role: "system", content: COMPANION_SYSTEM_PROMPT + hazardCtx + camCtx },
 		...conversationHistory.slice(-(MAX_HISTORY_TURNS * 2)),
 	];
 	const userContent = [{ type: "text", text: userText }];
@@ -452,6 +494,7 @@ async function callQwenChat(userText, base64Jpeg) {
 			temperature: 0.4,
 			max_tokens: 220,
 		}),
+		signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
 	});
 	const data = await resp.json().catch(() => ({}));
 	if (!resp.ok) {
@@ -470,10 +513,16 @@ async function handleUserAsk(overrideText = "") {
 	const q = (overrideText || askInput.value).trim();
 	if (!q) return;
 	if (!overrideText) askInput.value = "";
+	const askStartedAtMs = Date.now();
 	const b64 = captureFrameBase64();
 	addLog(`我说：${q}`);
 	try {
 		const answer = await callQwenChat(q, b64);
+		// Discard stale answers if a new "halt" danger was alerted while the model was thinking.
+		if (lastHaltAtMs > askStartedAtMs) {
+			addLog(`DROP [task] 丢弃危险发生前的过时回答，避免误导`, "drop");
+			return;
+		}
 		submitCandidate({
 			id: `req-${Date.now()}`,
 			kind: "task",

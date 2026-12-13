@@ -59,6 +59,7 @@ jobs:
           import android.speech.RecognizerIntent;
           import android.speech.SpeechRecognizer;
           import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
           import android.webkit.JavascriptInterface;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
@@ -137,15 +138,25 @@ jobs:
                   tts = new TextToSpeech(this, status -> {
                       if (status == TextToSpeech.SUCCESS) {
                           tts.setLanguage(Locale.CHINA);
+                          tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                              @Override public void onStart(String utteranceId) {}
+                              @Override public void onDone(String utteranceId) {
+                                  evalJs("window.onNativeTtsDone && window.onNativeTtsDone(" + quoteJs(utteranceId) + ")");
+                              }
+                              @Override public void onError(String utteranceId) {
+                                  evalJs("window.onNativeTtsDone && window.onNativeTtsDone(" + quoteJs(utteranceId) + ")");
+                              }
+                          });
                       }
                   });
                   if (getBridge() != null && getBridge().getWebView() != null) {
                       getBridge().getWebView().addJavascriptInterface(new Object() {
                           @JavascriptInterface
-                          public void speak(String text, float rate) {
+                          public void speak(String text, float rate, String utteranceId) {
                               if (tts != null) {
                                   tts.setSpeechRate(rate);
-                                  tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "wf_" + System.currentTimeMillis());
+                                  String uid = (utteranceId != null && !utteranceId.isEmpty()) ? utteranceId : ("wf_" + System.currentTimeMillis());
+                                  tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, uid);
                               }
                           }
                           @JavascriptInterface
