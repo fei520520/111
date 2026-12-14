@@ -42,6 +42,7 @@ import {
 	recordReflexSample,
 	recordVlmRtt,
 } from "./core/telemetry-stats.js";
+import { detectVoiceControlIntent, inferSpatialPan } from "./core/spatial-interaction.js";
 
 const STORAGE_KEY = "warnfirst_standalone_cfg_v1";
 const MEMORY_STORAGE_KEY = "warnfirst_dialogue_mem_v1";
@@ -125,12 +126,12 @@ const FRAME_DIFF_THRESHOLD = 4.5;
 const REFLEX_TICK_MS = 180;
 const REFLEX_COOLDOWN_MS = 4000;
 
-const COMPANION_SYSTEM_PROMPT = `你是「先声」，一位并肩陪着盲人朋友走路的贴身出行伙伴。你的说话质感要像豆包一样自然、鲜活、亲切、有画面感，绝不能像冷冰冰的机器报幕员。
-表达准则：
-1. 【并肩第一视角】：永远站在他身旁说话，用“你正前方两步”“你右手边一米左右”“十一点钟方向”，严禁出现“画面中”“图片显示”“镜头里可以看到”这类机器词。
-2. 【先给结论再铺画面】：第一句话先直接给最关心的结论或行动方向（比如“前面通道挺宽敞的，可以放心直走”），接着用一两句自然口语描绘周围关键细节（材质、状态、距离或店面气息），需要时顺带留一句贴心互动（比如“要不要我帮你念念门上的牌子？”）。
-3. 【避障指路干脆自然】：如果刚提醒过障碍或危险，直接告诉他具体怎么绕（比如“那个吉他包就在你脚尖前两步，往左迈一大步就能轻松绕过去，左边是空的”），不要反复念叨“请停下”。
-4. 【纯口语无符号】：全程用顺畅的日常口语整句表达，通常 2 到 4 句话（约 35 到 90 字，按问题复杂度自然伸缩），严禁使用 Markdown、星号、编号列表或括号注释。看不清就坦诚温和地让他把手机稍微转一点。`;
+const COMPANION_SYSTEM_PROMPT = `你是「先声」，一位并肩陪着盲人朋友走路的贴身领航伙伴，语气亲切自然像身边的好友，绝无机器腔。
+核心交互准则（抗听觉掩蔽 & 渐进式披露 & 地标锚定）：
+1. 【抗听觉掩蔽 · 一句话结论先行】：盲人走路必须用耳朵听车声和脚步声，默认回答严格控制在 1 到 2 句干脆自然的人话（约 22 到 42 字），直接给最重要的结论或行动方向，不主动啰嗦。只有当用户明确追问细节时才展开描述。
+2. 【环境地标锚定优先】：手机朝向未必等于身体朝向，优先用稳定的环境地标锚定位置（如“玻璃门靠墙那一侧”“沿着左手扶手往前两步”），配合时钟方向；严禁说“画面中”“图片显示”“镜头里”。
+3. 【避障指路直接给动作】：刚提醒过障碍时，直接说清怎么绕（如“吉他包就在脚前两步，往左迈一大步就能绕过去”），不重复喊停。
+4. 【纯口语零符号】：不用 Markdown、星号、编号列表。看不清就温和请他把手机稍微转一点。`;
 
 const COMBINED_SAFETY_FORECAST_PROMPT = `你是盲人朋友的贴身领航员，负责即时避障与未来 2-8 秒动态风险预测。请用自然、具体、带方位和步数的人话表达，结合连续两帧画面只输出一个 JSON 对象（不要 Markdown）：
 {
@@ -182,8 +183,8 @@ const logList = $("logList");
 const btnResetMemory = $("btnResetMemory");
 const btnClearLog = $("btnClearLog");
 
-// WebAudio Accessibility Earcons (zero external audio files, instant tactile-acoustic cues)
-function playEarcon(type) {
+// WebAudio Accessibility Earcons with Binaural Stereo Panning (CHI/ASSETS spatial sonification)
+function playEarcon(type, pan = 0) {
 	if (muted) return;
 	try {
 		const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -192,6 +193,7 @@ function playEarcon(type) {
 		if (audioCtx.state === "suspended") void audioCtx.resume();
 
 		const now = audioCtx.currentTime;
+		const clampedPan = Math.max(-1, Math.min(1, Number(pan) || 0));
 		const tone = (freq, startOffset, duration, wave = "sine", gainPeak = 0.14) => {
 			const osc = audioCtx.createOscillator();
 			const gain = audioCtx.createGain();
@@ -201,7 +203,14 @@ function playEarcon(type) {
 			gain.gain.exponentialRampToValueAtTime(gainPeak, now + startOffset + 0.012);
 			gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + duration);
 			osc.connect(gain);
-			gain.connect(audioCtx.destination);
+			if (typeof audioCtx.createStereoPanner === "function" && clampedPan !== 0) {
+				const panner = audioCtx.createStereoPanner();
+				panner.pan.setValueAtTime(clampedPan, now + startOffset);
+				gain.connect(panner);
+				panner.connect(audioCtx.destination);
+			} else {
+				gain.connect(audioCtx.destination);
+			}
 			osc.start(now + startOffset);
 			osc.stop(now + startOffset + duration + 0.01);
 		};
@@ -214,6 +223,8 @@ function playEarcon(type) {
 		} else if (type === "scan-ok") {
 			tone(660, 0, 0.06, "sine", 0.13);
 			tone(880, 0.065, 0.09, "sine", 0.15);
+		} else if (type === "caution-cue") {
+			tone(620, 0, 0.07, "triangle", 0.16);
 		} else if (type === "reflex-halt") {
 			tone(1040, 0, 0.08, "sawtooth", 0.22);
 			tone(1320, 0.09, 0.1, "sawtooth", 0.24);
@@ -295,6 +306,33 @@ function androidTtsBridge() {
 }
 
 let activeCloudAudio = null;
+let outputSpeaking = false;
+let outputAudioStartedAt = 0;
+let vadCooldownUntil = 0;
+const vadState = {
+	active: false,
+	stream: null,
+	ctx: null,
+	analyser: null,
+	buffer: null,
+	timer: null,
+	speaking: false,
+	startedAt: 0,
+	silenceSince: 0,
+	recorder: null,
+	chunks: [],
+	bargeStreak: 0,
+	echoFloor: null,
+	transcribing: false,
+	queue: [],
+};
+
+function markActualAudioBegin() {
+	outputSpeaking = true;
+	outputAudioStartedAt = Date.now();
+	vadState.echoFloor = null;
+	vadState.bargeStreak = 0;
+}
 const pendingCloudTtsCallbacks = new Map();
 
 /** Repair streaming WAV RIFF/data placeholder sizes (~2GB) so Android WebView decodes audio cleanly. */
@@ -332,6 +370,8 @@ window.onNativeCloudTts = (cbId, b64, errMsg) => {
 };
 
 function stopNativeOrWebTts() {
+	outputSpeaking = false;
+	outputAudioStartedAt = 0;
 	activeNativeTtsFinish = null;
 	activeNativeTtsUid = "";
 	pendingCloudTtsCallbacks.clear();
@@ -373,9 +413,12 @@ function triggerHaptic(level) {
 }
 
 function scheduleHandsFreeListen() {
-	if (!handsFreeMode || isListening) return;
+	if (!handsFreeMode) return;
+	// When continuous full-duplex VAD is active, the microphone is ALREADY live — no restart needed!
+	if (vadState.active) return;
+	if (isListening) return;
 	setTimeout(() => {
-		if (handsFreeMode && !arbiterState.speaking && !isListening) {
+		if (handsFreeMode && !vadState.active && !arbiterState.speaking && !isListening) {
 			startListeningOnce();
 		}
 	}, 320);
@@ -388,6 +431,7 @@ function playLocalTtsOnly(text, rate, token, done) {
 		activeNativeTtsUid = uid;
 		activeNativeTtsFinish = done;
 		try {
+			markActualAudioBegin();
 			bridge.speak(text, rate, uid);
 		} catch (err) {
 			addLog(`原生语音播报异常：${err?.message || err}`, "drop");
@@ -402,6 +446,7 @@ function playLocalTtsOnly(text, rate, token, done) {
 		return;
 	}
 	window.speechSynthesis.cancel();
+	markActualAudioBegin();
 	const msg = new SpeechSynthesisUtterance(text);
 	msg.lang = "zh-CN";
 	msg.rate = rate;
@@ -416,6 +461,9 @@ function playSpeech(text, rate, onComplete, preferFastLocal = false) {
 	const done = () => {
 		if (doneCalled || token !== currentSpeakToken) return;
 		doneCalled = true;
+		outputSpeaking = false;
+		outputAudioStartedAt = 0;
+		vadCooldownUntil = Date.now() + 260;
 		onComplete();
 	};
 
@@ -425,7 +473,7 @@ function playSpeech(text, rate, onComplete, preferFastLocal = false) {
 	}
 
 	const bridge = androidTtsBridge();
-	if (bridge && isListening && typeof bridge.stopListening === "function") {
+	if (!vadState.active && bridge && isListening && typeof bridge.stopListening === "function") {
 		try { bridge.stopListening(); } catch { /* ignore */ }
 		setListeningUI(false, "🔊 播报中…（点此结束）");
 	}
@@ -475,6 +523,7 @@ function playSpeech(text, rate, onComplete, preferFastLocal = false) {
 					if (activeCloudAudio === audio) activeCloudAudio = null;
 					playLocalTtsOnly(text, rate, token, done);
 				};
+				audio.onplay = () => markActualAudioBegin();
 				audio.play().catch(() => {
 					URL.revokeObjectURL(url);
 					playLocalTtsOnly(text, rate, token, done);
@@ -543,7 +592,8 @@ function speakUtterance(utterance, merged = []) {
 
 	if (utterance.kind === "safety") {
 		showBanner(text);
-		if (utterance.source === "fast-reflex") playEarcon("reflex-halt");
+		const pan = inferSpatialPan(text);
+		playEarcon(utterance.severity === "caution" ? "caution-cue" : "reflex-halt", pan);
 		triggerHaptic(utterance.severity === "caution" ? "caution" : "halt");
 	}
 
@@ -929,13 +979,14 @@ function toggleHazardLoop() {
  * via QUEUE_ADD, delivering Doubao-like zero-wait full-duplex conversation!
  * Automatically falls back to non-streaming JSON if the endpoint does not return text/event-stream.
  */
-async function streamOrFetchQwenChat(userText, base64Jpeg, memSnapshot, onFirstClause, onMoreClause) {
+async function streamOrFetchQwenChat(userText, base64Jpeg, memSnapshot, onFirstClause, onMoreClause, expandDetail = false) {
 	if (!config.apiKey.trim()) {
 		throw new Error("请先在「遥测与设置」页填写 API Key");
 	}
 	const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
 	const extraCtx = [
 		lastActiveHazardText ? `[当前状态：刚提醒过危险「${lastActiveHazardText}」，请结合画面优先给安全绕行建议。]` : "",
+		expandDetail ? "[用户请求渐进展开：本轮请突破简短限制，用 3 到 5 句自然生动的口语详细描绘周围空间细节、地标与文字（约 60-110 字）。]" : "",
 		base64Jpeg ? "" : "[注意：当前未开启摄像头，看不到实时画面，如用户问眼前情况请温和提醒他先开摄像头。]",
 	].filter(Boolean).join("\n");
 
@@ -1066,6 +1117,33 @@ async function handleUserAsk(overrideText = "") {
 		return;
 	}
 
+	// Zero-Mode Fluid Intent Routing (Project Astra style: control verbosity & stop purely by natural speech)
+	const ctrl = detectVoiceControlIntent(q);
+	if (ctrl.kind === "stop-speaking") {
+		currentSpeakToken++;
+		stopNativeOrWebTts();
+		arbiterState = markFinished(arbiterState);
+		addLog(`语音打断：${q}`);
+		return;
+	}
+	if (ctrl.kind === "set-mode") {
+		config.travelMode = ctrl.mode;
+		saveConfig(config);
+		document.querySelectorAll(".pill-btn").forEach((p) => p.classList.toggle("active", p.dataset.mode === ctrl.mode));
+		updateHeader();
+		addLog(`语音切换模式：${ctrl.mode}`);
+		submitCandidate({
+			id: `mode-${Date.now()}`,
+			kind: "task",
+			text: ctrl.reply,
+			createdAtMs: Date.now(),
+			ttlMs: 8000,
+			source: "request",
+		});
+		return;
+	}
+	const expandDetail = ctrl.kind === "expand-detail";
+
 	playEarcon("thinking");
 	const askStartedAtMs = Date.now();
 	const memBeforeCurrent = dialogueMemory;
@@ -1089,7 +1167,7 @@ async function handleUserAsk(overrideText = "") {
 		// Standard path (web browser or channel currently busy -> arbitrate whole reply cleanly)
 		try {
 			let full = "";
-			await streamOrFetchQwenChat(q, b64, memBeforeCurrent, (c) => { full += c; }, (c) => { full += c; });
+			await streamOrFetchQwenChat(q, b64, memBeforeCurrent, (c) => { full += c; }, (c) => { full += c; }, expandDetail);
 			if (lastHaltAtMs > askStartedAtMs) {
 				addLog(`DROP [task] 丢弃危险发生前的过时回答`, "drop");
 				return;
@@ -1151,10 +1229,11 @@ async function handleUserAsk(overrideText = "") {
 				setSpokenDisplay("流式伙伴", "tag task", accumulatedSpoken);
 				addLog(`⚡ STREAM-SPEAK [TTFT首句]：${firstClause}`, "task");
 
-				if (isListening && typeof bridge.stopListening === "function") {
+				if (!vadState.active && isListening && typeof bridge.stopListening === "function") {
 					try { bridge.stopListening(); } catch { /* ignore */ }
 					setListeningUI(false, "🔊 流式回答中…");
 				}
+				markActualAudioBegin();
 				const uid = `wf_${streamToken}_${++chunkSeq}`;
 				if (isFinal) {
 					activeNativeTtsUid = uid;
@@ -1196,6 +1275,7 @@ async function handleUserAsk(overrideText = "") {
 					bridge.speakChunk(nextClause || " ", 1.03, uid, false);
 				}
 			},
+			expandDetail,
 		);
 
 		if (!accumulatedSpoken && !streamAborted && full) {
@@ -1214,16 +1294,322 @@ async function handleUserAsk(overrideText = "") {
 	}
 }
 
+// --- Full-Duplex Continuous VAD + Adaptive Echo Barge-In + `qwen3-asr-flash` ---
+const VAD_THRESHOLD = 0.042;
+const VAD_SILENCE_MS = 620;
+const VAD_MAX_MS = 11000;
+const VAD_STALE_MS = 22000;
+const BARGE_IN_FLOOR = 0.095;
+const BARGE_IN_CEILING = 0.30;
+const BARGE_ECHO_MARGIN = 1.6;
+const BARGE_IN_STREAK = 3;      // 3 x 90ms ~ 270ms sustained voice over echo
+const BARGE_IN_GRACE_MS = 320;  // measure speaker echo floor during first 320ms of playback
+
+function updateVadMeter(vol, mode = "idle", text = "") {
+	const row = $("vadMeterRow");
+	const fill = $("vadFill");
+	const label = $("vadLabel");
+	if (!row || !fill || !label) return;
+	if (!vadState.active) {
+		row.classList.add("hidden");
+		return;
+	}
+	row.classList.remove("hidden");
+	const pct = Math.min(100, Math.max(4, Math.round(vol * 340)));
+	fill.style.width = `${pct}%`;
+	fill.className = `vad-fill${mode === "talking" ? " talking" : mode === "barge" ? " barge" : ""}`;
+	if (text) label.textContent = text;
+}
+
+function encodeWavBase64(samples, sampleRate) {
+	const buffer = new ArrayBuffer(44 + samples.length * 2);
+	const view = new DataView(buffer);
+	const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+	writeStr(0, "RIFF");
+	view.setUint32(4, 36 + samples.length * 2, true);
+	writeStr(8, "WAVE");
+	writeStr(12, "fmt ");
+	view.setUint32(16, 16, true);
+	view.setUint16(20, 1, true);
+	view.setUint16(22, 1, true);
+	view.setUint32(24, sampleRate, true);
+	view.setUint32(28, sampleRate * 2, true);
+	view.setUint16(32, 2, true);
+	view.setUint16(34, 16, true);
+	writeStr(36, "data");
+	view.setUint32(40, samples.length * 2, true);
+	let offset = 44;
+	for (let i = 0; i < samples.length; i++, offset += 2) {
+		const s = Math.max(-1, Math.min(1, samples[i]));
+		view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+	}
+	const bytes = new Uint8Array(buffer);
+	let binary = "";
+	const chunk = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunk) {
+		binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+	}
+	return btoa(binary);
+}
+
+async function blobToWavBase64(blob) {
+	const ab = await blob.arrayBuffer();
+	const Ctx = window.AudioContext || window.webkitAudioContext;
+	const ctx = new Ctx();
+	let decoded;
+	try { decoded = await ctx.decodeAudioData(ab); } finally { void ctx.close(); }
+	const sampleRate = 16000;
+	const frames = Math.max(1, Math.round(decoded.duration * sampleRate));
+	const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+	const offline = new OfflineCtx(1, frames, sampleRate);
+	const src = offline.createBufferSource();
+	src.buffer = decoded;
+	src.connect(offline.destination);
+	src.start();
+	const rendered = await offline.startRendering();
+	return encodeWavBase64(rendered.getChannelData(0), sampleRate);
+}
+
+async function transcribeWithQwenAsr(wavBase64) {
+	const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+	const dataUri = `data:audio/wav;base64,${wavBase64}`;
+	const resp = await fetch(url, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Authorization: `Bearer ${config.apiKey.trim()}`,
+		},
+		body: JSON.stringify({
+			model: "qwen3-asr-flash",
+			messages: [{ role: "user", content: [{ type: "input_audio", input_audio: { data: dataUri, format: "wav" } }] }],
+		}),
+		signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
+	});
+	const res = await resp.json().catch(() => ({}));
+	if (!resp.ok) throw new Error(res?.error?.message || `ASR HTTP ${resp.status}`);
+	return (res?.choices?.[0]?.message?.content || "").trim();
+}
+
+function vadRmsVolume() {
+	if (!vadState.analyser || !vadState.buffer) return 0;
+	vadState.analyser.getByteTimeDomainData(vadState.buffer);
+	let sum = 0;
+	for (let i = 0; i < vadState.buffer.length; i++) {
+		const v = (vadState.buffer[i] - 128) / 128;
+		sum += v * v;
+	}
+	return Math.sqrt(sum / vadState.buffer.length);
+}
+
+function startVadSegment() {
+	if (typeof MediaRecorder === "undefined" || !vadState.stream) {
+		vadState.speaking = false;
+		return;
+	}
+	if (vadState.recorder && vadState.recorder.state !== "inactive") return;
+	vadState.chunks = [];
+	isListening = true;
+	try {
+		const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+			? "audio/webm;codecs=opus"
+			: MediaRecorder.isTypeSupported("audio/webm")
+				? "audio/webm"
+				: "";
+		vadState.recorder = mime ? new MediaRecorder(vadState.stream, { mimeType: mime }) : new MediaRecorder(vadState.stream);
+		vadState.recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) vadState.chunks.push(ev.data); };
+		vadState.recorder.onstop = () => {
+			vadState.recorder = null;
+			isListening = false;
+			void enqueueVadSegment();
+		};
+		vadState.recorder.onerror = () => {
+			vadState.recorder = null;
+			vadState.speaking = false;
+			isListening = false;
+		};
+		vadState.recorder.start();
+	} catch {
+		vadState.recorder = null;
+		vadState.speaking = false;
+		isListening = false;
+	}
+}
+
+function stopVadSegment() {
+	const r = vadState.recorder;
+	if (!r) return;
+	try { if (r.state !== "inactive") r.stop(); } catch { /* ignore */ }
+}
+
+async function enqueueVadSegment() {
+	if (!vadState.chunks.length) return;
+	const chunks = vadState.chunks;
+	vadState.chunks = [];
+	vadState.queue.push({ blob: new Blob(chunks, { type: chunks[0]?.type || "audio/webm" }), atMs: Date.now() });
+	if (vadState.transcribing) return;
+	vadState.transcribing = true;
+	try {
+		while (vadState.queue.length > 0) {
+			const item = vadState.queue.shift();
+			if (!item || Date.now() - item.atMs > VAD_STALE_MS) continue;
+			try {
+				updateVadMeter(0.05, "idle", "正在识别语音…");
+				const wavB64 = await blobToWavBase64(item.blob);
+				const text = await transcribeWithQwenAsr(wavB64);
+				if (!text || text.length < 2) {
+					updateVadMeter(0.02, "idle", "全双工监听中 · 随时开口");
+					continue;
+				}
+				updateVadMeter(0.05, "idle", `听清：${text.slice(0, 14)}`);
+				await handleUserAsk(text);
+			} catch (err) {
+				addLog(`语音识别异常：${err.message}`, "drop");
+			}
+		}
+	} finally {
+		vadState.transcribing = false;
+		if (vadState.active) updateVadMeter(0.02, "idle", "全双工监听中 · 随时开口");
+	}
+}
+
+function bargeInInterrupt() {
+	vadState.bargeStreak = 0;
+	vadState.echoFloor = null;
+	currentSpeakToken++;
+	stopNativeOrWebTts();
+	arbiterState = markFinished(arbiterState);
+	updateHeader();
+	triggerHaptic("tap");
+	updateVadMeter(0.25, "barge", "⚡ 已听到您插话，立即倾听…");
+	addLog("⚡ [全双工打断] 检测到用户开口插话，AI 立即让出声道");
+	if (!vadState.speaking) {
+		vadState.speaking = true;
+		vadState.startedAt = Date.now();
+		vadState.silenceSince = 0;
+		startVadSegment();
+	}
+}
+
+function vadTick() {
+	if (!vadState.active) return;
+	const vol = vadRmsVolume();
+	const now = Date.now();
+
+	if (outputSpeaking) {
+		if (!outputAudioStartedAt) return;
+		if (now - outputAudioStartedAt <= BARGE_IN_GRACE_MS) {
+			vadState.echoFloor = vadState.echoFloor === null ? vol : Math.max(vadState.echoFloor, vol);
+			vadState.bargeStreak = 0;
+			updateVadMeter(vol, "idle", "AI播报中 · 随时开口打断");
+			return;
+		}
+		// Hard safety rule: NEVER allow user speech to cut off an emergency `safety/halt` warning!
+		const cur = arbiterState.speaking?.utterance;
+		if (cur && cur.kind === "safety" && cur.severity !== "caution") {
+			vadState.bargeStreak = 0;
+			updateVadMeter(vol, "barge", "🛡️ 紧急安全预警播报保护中");
+			return;
+		}
+		const bar = Math.min(BARGE_IN_CEILING, Math.max(BARGE_IN_FLOOR, (vadState.echoFloor ?? 0) * BARGE_ECHO_MARGIN));
+		updateVadMeter(vol, vol > bar ? "barge" : "idle", "AI播报中 · 随时开口打断");
+		if (vol > bar) {
+			vadState.bargeStreak += 1;
+			if (vadState.bargeStreak >= BARGE_IN_STREAK) bargeInInterrupt();
+		} else {
+			vadState.echoFloor = vadState.echoFloor === null ? vol : vadState.echoFloor * 0.9 + vol * 0.1;
+			vadState.bargeStreak = 0;
+		}
+		return;
+	}
+
+	if (now < vadCooldownUntil) return;
+
+	if (vol > VAD_THRESHOLD) {
+		vadState.silenceSince = 0;
+		updateVadMeter(vol, "talking", "🎙️ 正在听您说…");
+		if (!vadState.speaking) {
+			vadState.speaking = true;
+			vadState.startedAt = now;
+			startVadSegment();
+		}
+	} else if (vadState.speaking) {
+		updateVadMeter(vol, "talking", "🎙️ 正在收尾…");
+		if (!vadState.silenceSince) vadState.silenceSince = now;
+		if (now - vadState.silenceSince > VAD_SILENCE_MS) {
+			vadState.speaking = false;
+			stopVadSegment();
+		}
+	} else {
+		updateVadMeter(vol, "idle");
+	}
+
+	if (vadState.speaking && now - vadState.startedAt > VAD_MAX_MS) {
+		vadState.speaking = false;
+		stopVadSegment();
+	}
+}
+
+async function startFullDuplexVad() {
+	if (vadState.active) return true;
+	if (!config.apiKey.trim()) {
+		addLog("请先在「遥测与设置」填写 API Key 再开启全双工免提对话", "drop");
+		return false;
+	}
+	if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+		return false;
+	}
+	try {
+		vadState.stream = await navigator.mediaDevices.getUserMedia({
+			audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+		});
+		const Ctx = window.AudioContext || window.webkitAudioContext;
+		vadState.ctx = new Ctx();
+		const src = vadState.ctx.createMediaStreamSource(vadState.stream);
+		vadState.analyser = vadState.ctx.createAnalyser();
+		vadState.analyser.fftSize = 1024;
+		src.connect(vadState.analyser);
+		vadState.buffer = new Uint8Array(vadState.analyser.fftSize);
+		vadState.active = true;
+		vadState.timer = setInterval(vadTick, 90);
+		playEarcon("listen-on");
+		triggerHaptic("tap");
+		btnVoiceCall.classList.add("active");
+		btnVoiceCall.textContent = "🛑 全双工免提开启中（随时插话打断 · 点此关闭）";
+		updateVadMeter(0.03, "idle", "全双工监听中 · 随时开口");
+		addLog("🎙️ 全双工常驻 VAD 已开启：直接开口即可对话，AI说话时您一开口即刻打断");
+		return true;
+	} catch (err) {
+		addLog(`麦克风开启失败：${err.message}，回退单次识别`, "drop");
+		return false;
+	}
+}
+
+function stopFullDuplexVad() {
+	if (!vadState.active) return;
+	vadState.active = false;
+	if (vadState.timer) { clearInterval(vadState.timer); vadState.timer = null; }
+	stopVadSegment();
+	try { vadState.stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+	try { void vadState.ctx?.close(); } catch { /* ignore */ }
+	vadState.stream = null;
+	vadState.ctx = null;
+	vadState.analyser = null;
+	vadState.speaking = false;
+	isListening = false;
+	updateVadMeter(0);
+}
+
 function setListeningUI(active, label = "") {
 	isListening = active;
 	btnVoiceAsk.textContent = active ? "⏺" : "🎤";
 	if (active && blindLiveText) blindLiveText.textContent = "正在听您说话，请讲…";
+	if (vadState.active) return;
 	if (handsFreeMode) {
 		btnVoiceCall.classList.add("active");
-		btnVoiceCall.textContent = active ? "🎙️ 正在听你说话…（点此结束）" : (label || "🎙️ 流式对话中…（点此结束）");
+		btnVoiceCall.textContent = active ? "🎙️ 正在听你说话…（点此结束）" : (label || "🎙️ 对话中…（点此结束）");
 	} else {
 		btnVoiceCall.classList.remove("active");
-		btnVoiceCall.textContent = "🎙️ 连续流式语音对话（首句秒回）";
+		btnVoiceCall.textContent = "🎙️ 开启全双工免提对话（随时插话打断）";
 	}
 }
 
@@ -1288,18 +1674,22 @@ function startListeningOnce() {
 	rec.start();
 }
 
-function toggleVoiceCall() {
+async function toggleVoiceCall() {
 	handsFreeMode = !handsFreeMode;
 	if (handsFreeMode) {
-		addLog("🎙️ 已开启连续流式语音对话模式");
-		startListeningOnce();
+		const ok = await startFullDuplexVad();
+		if (!ok && handsFreeMode) {
+			addLog("🎙️ 已开启连续语音对话模式");
+			startListeningOnce();
+		}
 	} else {
+		stopFullDuplexVad();
 		const bridge = androidTtsBridge();
 		if (bridge && typeof bridge.stopListening === "function") {
 			try { bridge.stopListening(); } catch { /* ignore */ }
 		}
 		setListeningUI(false);
-		addLog("已结束连续语音对话");
+		addLog("已结束全双工免提对话");
 	}
 }
 
@@ -1322,8 +1712,9 @@ function initBlindGestureCanvas() {
 		triggerHaptic("tap");
 		playEarcon("scan-ok");
 		if (!cameraStream) void toggleCamera();
-		setSpokenDisplay("盲操就绪", "tag task", "全屏盲操已开启，单击任意处说话，双击读文字，长按求助");
-		playSpeech("全屏盲操已开启，轻点屏幕说话，双击读文字，长按求助", 1.05, () => {});
+		if (!handsFreeMode) void toggleVoiceCall();
+		setSpokenDisplay("盲操就绪", "tag task", "全屏盲操与全双工对话已开启，直接开口说话，随时插话打断");
+		playSpeech("全屏盲操已开启，我一直在听，直接说话就行，随时可以打断我", 1.04, () => {}, true);
 	});
 
 	btnExitBlind.addEventListener("click", () => {

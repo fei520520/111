@@ -16,8 +16,8 @@
 		<div class="brand">
 			<span class="dot" id="statusDot"></span>
 			<div>
-				<div class="brand-title">先声 Warnfirst <small class="ver-tag">v2.0</small></div>
-				<div class="brand-sub" id="policyBadge">快慢双层架构 · 流式全双工</div>
+				<div class="brand-title">先声 Warnfirst <small class="ver-tag">v2.1</small></div>
+				<div class="brand-sub" id="policyBadge">全双工随时打断 · 空间声像</div>
 			</div>
 		</div>
 		<div class="top-actions">
@@ -83,8 +83,12 @@
 			</div>
 
 			<div class="voice-call-row">
-				<button class="btn-call" id="btnVoiceCall">🎙️ 连续流式语音对话（首句秒回）</button>
+				<button class="btn-call" id="btnVoiceCall">🎙️ 开启全双工免提对话（随时插话打断）</button>
 				<button class="btn-secondary btn-ocr" id="btnReadText" title="一键朗读眼前文字">📖 读文字</button>
+			</div>
+			<div class="vad-meter-row hidden" id="vadMeterRow">
+				<div class="vad-track"><div class="vad-fill" id="vadFill"></div></div>
+				<span class="vad-label" id="vadLabel">全双工监听中 · 随时开口</span>
 			</div>
 
 			<div class="ask-bar">

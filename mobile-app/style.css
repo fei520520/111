@@ -286,6 +286,34 @@ body {
 }
 .btn-ocr { padding: 14px 14px; border-radius: 12px; }
 
+.vad-meter-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 6px 10px;
+	border-radius: 9px;
+	background: #0b1120;
+	border: 1px solid var(--border);
+	font-size: 12px;
+}
+.vad-meter-row.hidden { display: none; }
+.vad-track {
+	flex: 1;
+	height: 6px;
+	border-radius: 99px;
+	background: #1e293b;
+	overflow: hidden;
+}
+.vad-fill {
+	height: 100%;
+	width: 4%;
+	background: #3b82f6;
+	transition: width 80ms linear, background-color 120ms ease;
+}
+.vad-fill.talking { background: #22c55e; }
+.vad-fill.barge { background: #f97316; }
+.vad-label { color: var(--muted); font-size: 11px; flex-shrink: 0; }
+
 button {
 	border: none;
 	border-radius: 10px;

@@ -16,6 +16,7 @@ const CORE_FILES = [
 	"dialogue-memory.js",
 	"fast-reflex.js",
 	"telemetry-stats.js",
+	"spatial-interaction.js",
 ];
 
 mkdirSync(targetCore, { recursive: true });
