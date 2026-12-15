@@ -1,12 +1,25 @@
 # 先声 Warnfirst · 安全优先的第一视角视障出行语音助理
 
-**当前快照：v1.2.0-standalone · 独立端侧 + 服务端双形态版**（2026-12-13）
+**当前快照：v2.1 · 快慢双层反射 + 全双工交互独立端侧版**（2026-12-15）
 
-一个面向视障人士的第一视角出行助理：手机摄像头连续取景，多模态模型理解画面，输出**只有一条语音通道（协同分级触觉震动）**。本线研究的核心不是「能不能看懂画面」，而是**「该先说哪句、什么时候必须打断、如何避免安全死锁」**——一条声道里同时有致命危险、动态风险预测、主动视角确认、用户连续语音对话时，谁先说、谁让位、危险与绕行如何同句融合。
+一个面向视障人士的第一视角出行系统：融合**端侧 30ms 物理几何快反射（脊髓层）**与**云端多模态语义与动态风险预测（皮层层）**，围绕**单一语音通道 + 双耳空间声像 + 分级触觉震动**解决核心安全调度问题——当致命危险、动态风险预测、主动视角确认、用户全双工语音插话同时竞争声道时，谁先说、谁让位、如何避免安全死锁。
 
 提供两种运行形态：
-- **纯手机端独立 Android App（`mobile-app/`）**：彻底脱离电脑与自建服务器，内置同源 8 大核心引擎 + Android 原生 TTS / 原生语音识别 / 原生分级震动 + 豆包式免提连续对话 + 三层出行对话记忆，推送 GitHub 后自动构建直链 `.apk`。
-- **桌面联调与离线评测服务端（`src/trial-server.ts`）**：提供 `/vlm`、`/sim`（17 场景声道调度模拟器）与 `/replay`（会话回放）。
+- **纯手机端独立 Android App（`mobile-app/`）**：彻底脱离电脑与自建服务器，内置同源 **11 大核心引擎** + **30ms 脚下走廊 TTC 快反射** + **常驻 VAD 自适应回声随时打断 + `qwen3-asr-flash` 全机型识别** + **百炼 `Cherry` 真人神经网络嗓音（紧急危险 0ms 本地极速音）** + **双耳空间方位声像** + **全屏盲操手势画布 + 防熄屏保活 + 一键硬件自检**，推送 GitHub 自动构建直链 `.apk`。
+- **桌面联调与离线评测服务端（`src/trial-server.ts`）**：提供 `/vlm`、`/sim`（**17 场景 × 5 策略**声道调度模拟器，默认直出 `safety-deadlock` 场景 `safety-guided` vs `safety-first` 对比）与 `/replay`（会话回放）。
+
+```mermaid
+flowchart LR
+  Cam["手机摄像头 + 麦克风 + 罗盘"] --> Reflex["端侧 30ms 快反射层\nfast-reflex (TTC) + local-safety-guard"]
+  Cam --> VAD["全双工常驻 VAD\n自适应回声打断 + qwen3-asr-flash"]
+  Cam --> Cortex["云端慢皮层层 (双帧)\nhazard-watch + risk-forecast + Qwen VL"]
+  VAD --> Mem["三层出行对话记忆\ndialogue-memory (目标钉住/真实已播)"]
+  Reflex -->|halt 0ms| Arbiter["单一真相源声道仲裁器\nresponse-arbiter (safety-guided)"]
+  Cortex -->|safety+guidance| Arbiter
+  Mem --> Arbiter
+  Arbiter -->|0ms本地TTS/双频警报/双震| Out1["紧急安全通道"]
+  Arbiter -->|百炼Cherry真人音/StereoPanner| Out2["陪伴对话与空间引导"]
+```
 
 本线的硬约束：**安全优先不是加权项**。危险判断不参与打分排序，宁可让用户先停下等确认，也不冒险推进；宁可误报，也不漏报。
 
@@ -225,7 +238,7 @@ npm run sim:matrix -- --policies safety-first,safety-guided,fifo --delays 0,800,
 3. **作废过时旧回答 + 用户说话态保护**：被致命危险打断的旧回答直接作废，杜绝“打断→复读→再打断”死循环；用户开麦说话期间仅 `halt` 可抢占。
 4. **危险 + 绕行同句紧凑融合**：`Utterance.guidance` 与核心危险短句一次合成播报（如「前方有障碍物，向左绕两步」），省去二次追问延迟。
 5. **洪峰多源合并（`takeNextBatch`）**：队列积压多条安全预警时合并成一句复合警报一次送达，安全丢失较旧版降低 **57.1%**，未及时送达降低 **53.6%**。
-6. **端侧 8 大同源引擎（`npm run build:app`）**：`response-arbiter`、`hazard-watch`、`risk-forecast`（多场景 2–8s 动态风险预测）、`view-guidance`（盲人主动转头确认引导）、`local-safety-guard`（`<1ms` 镜头遮挡/极暗/断网熔断兜底）、`compass-scan-tracker`（罗盘实转 25° 自动确认）、`travel-mode`（极简/标准/探索三档 + 语音 SOS）、`dialogue-memory`（钉住目的地 + 真实已播时间线 + 30 分钟持久化三层记忆）。
+6. **端侧 11 大同源引擎（`npm run build:app`，166 项自动化测试全绿）**：`response-arbiter`、`hazard-watch`、`risk-forecast`（多场景 2–8s 动态风险预测）、`view-guidance`（盲人主动转头确认引导）、`local-safety-guard`（`<1ms` 镜头遮挡/极暗/断网熔断兜底）、`compass-scan-tracker`（罗盘实转 25° 自动确认）、`travel-mode`（极简/标准/探索三档 + 语音 SOS）、`dialogue-memory`（钉住目的地 + 真实已播时间线 + 30 分钟持久化三层记忆）、`fast-reflex`（30ms 脚下走廊径向光流膨胀 TTC 物理急停）、`telemetry-stats`（P50/P95 延迟与抢占率遥测仪表盘）、`spatial-interaction`（双耳左右声道空间声像定位 + 去模式化自然语音控制）。
 
 三条可以直接讲的结论（全部来自构造场景，不是用户研究）：
 

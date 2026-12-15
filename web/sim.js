@@ -34,6 +34,8 @@ const REASON_LABEL = {
   "latch-reminder-interval": "丢弃：同一处危险，提醒间隔未到",
   "expired-in-queue": "丢弃：排到过期",
   "resumed-after-preemption": "被打断后重播",
+  "merged-safety-flood": "洪峰合并：同句复合预警",
+  "queued-while-user-speaking": "排队：用户正在说话",
   "trace-ended": "模拟结束时仍未播出",
   finished: "播完",
 };
@@ -127,8 +129,9 @@ async function loadMeta() {
     fillSelect($("scenario-select"), meta.scenarios.map((item) => [item.id, item.label]));
     fillSelect($("policy-a-select"), meta.policies.map((item) => [item.id, item.label]));
     fillSelect($("policy-b-select"), [["", "不对比"], ...meta.policies.map((item) => [item.id, item.label])]);
-    $("policy-a-select").value = meta.policies[0]?.id ?? "";
-    $("policy-b-select").value = meta.policies.find((item) => item.id === "fifo")?.id ?? "";
+    $("scenario-select").value = meta.scenarios.find((item) => item.id === "safety-deadlock")?.id ?? meta.scenarios[0]?.id ?? "";
+    $("policy-a-select").value = meta.policies.find((item) => item.id === "safety-guided")?.id ?? meta.policies[0]?.id ?? "";
+    $("policy-b-select").value = meta.policies.find((item) => item.id === "safety-first")?.id ?? meta.policies.find((item) => item.id === "fifo")?.id ?? "";
     $("start-delay").value = String(meta.constants?.defaultStartDelayMs ?? 800);
     $("speech-rate").value = String(meta.constants?.defaultSpeechRate ?? 1);
     $("safety-deadline").value = String(meta.constants?.safetyDeadlineMs ?? 2000);

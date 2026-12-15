@@ -777,6 +777,52 @@ function stopFastReflexLoop() {
 	prevReflexLuma = null;
 }
 
+let wakeLockSentinel = null;
+
+async function requestScreenWakeLock() {
+	try {
+		if ("wakeLock" in navigator && !wakeLockSentinel) {
+			wakeLockSentinel = await navigator.wakeLock.request("screen");
+			wakeLockSentinel.addEventListener("release", () => { wakeLockSentinel = null; });
+		}
+	} catch { /* ignore unsupported wakeLock */ }
+}
+
+async function runPreflightSelfCheck() {
+	const results = [];
+	const hasCam = Boolean(navigator.mediaDevices?.getUserMedia);
+	results.push(`摄像头接口:${hasCam ? "正常" : "不可用"}`);
+	const hasNativeTts = Boolean(androidTtsBridge());
+	results.push(`语音引擎:${hasNativeTts ? "Android原生" : "浏览器Web"}`);
+	results.push(`罗盘传感器:${currentCompassHeading !== null ? "已就绪" : "待晃动激活"}`);
+	results.push(`API配置:${config.apiKey.trim() ? "已填Key" : "未填Key"}`);
+
+	let apiOk = false;
+	if (config.apiKey.trim()) {
+		try {
+			const url = `${config.baseUrl.replace(/\/+$/, "")}/models`;
+			const resp = await fetch(url, {
+				headers: { Authorization: `Bearer ${config.apiKey.trim()}` },
+				signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(4500) : undefined,
+			});
+			apiOk = resp.ok || resp.status === 404 || resp.status === 405;
+		} catch {
+			apiOk = false;
+		}
+	}
+	results.push(`网络连通:${apiOk ? "畅通" : "离线/超时"}`);
+
+	const summaryText = results.join(" · ");
+	$("teleExportHint").textContent = summaryText;
+	addLog(`🩺 自检结果：${summaryText}`);
+
+	const spoken = (hasCam && (apiOk || !config.apiKey.trim()))
+		? "设备自检通过，本地快反射与语音模块就绪，可以安全出发"
+		: "自检发现网络未连通或配置缺失，本地快反射仍可离线兜底，请注意安全";
+	playEarcon("scan-ok");
+	playSpeech(spoken, 1.04, () => {}, true);
+}
+
 // Camera
 async function toggleCamera() {
 	if (cameraStream) {
@@ -802,6 +848,7 @@ async function toggleCamera() {
 		btnCamera.textContent = "关闭摄像头";
 		btnHazardLoop.disabled = false;
 		statusDot.className = "dot online";
+		void requestScreenWakeLock();
 		startFastReflexLoop();
 		addLog("摄像头已开启 · 端侧 30ms 几何 TTC 快反射已激活");
 		if (config.apiKey.trim() && !hazardTimer) {
@@ -1948,6 +1995,11 @@ $("btnExportTelemetry").addEventListener("click", async () => {
 		addLog(`遥测报告：${reportJson}`);
 	}
 	setTimeout(() => { $("teleExportHint").textContent = ""; }, 2500);
+});
+
+$("btnSelfCheck")?.addEventListener("click", () => {
+	triggerHaptic("tap");
+	void runPreflightSelfCheck();
 });
 
 $("cfgBaseUrl").value = config.baseUrl;
